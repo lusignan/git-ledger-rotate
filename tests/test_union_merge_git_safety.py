@@ -105,7 +105,7 @@ class UnionMergeGitSafetyTests(unittest.TestCase):
                 self.assertEqual(err.exit_code, 2)
                 self.assertEqual(err.rule_id, "ledger.worktree_union_hazard")
                 self.assertIn("feat/worker-wt", err.message)
-                self.assertIn(str(wt_path.resolve()), err.message)
+                self.assertIn(wt_path.resolve().as_posix(), err.message.replace("\\", "/"))
                 self.assertIn("--through 2026-01-02", err.message)
 
                 # Safe rotation through 2026-01-02 keeps Day 3 (present in C0) as anchor -> succeeds exit 0.
