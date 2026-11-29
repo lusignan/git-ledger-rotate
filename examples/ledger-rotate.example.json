@@ -1,0 +1,16 @@
+{
+  "live_ledger": "docs/decisions/DECISIONS.md",
+  "archive_dir": "docs/decisions",
+  "archive_prefix": "decisions",
+  "frozen_manifest": "docs/decisions/ledger_frozen.toml",
+  "max_live_lines": 5000,
+  "records_start_marker": "<!-- ledger:records -->",
+  "preserved_sentinels": [
+    "<!-- ledger:sentinel -->"
+  ],
+  "record_date_patterns": [
+    "^###\\s+.*?\\b(20\\d{2}-\\d{2}-\\d{2})\\b",
+    "^(20\\d{2}-\\d{2}-\\d{2})\\s+\\d{2}:\\d{2}\\b",
+    "^[A-Z][A-Za-z0-9 ,'-]{0,90}\\(.*?\\b(20\\d{2}-\\d{2}-\\d{2})\\b"
+  ]
+}

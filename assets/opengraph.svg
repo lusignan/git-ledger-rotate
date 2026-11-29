@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img">
+  <rect x="0" y="0" width="1280" height="640" fill="#F6F7F2"/>
+  <rect x="36" y="36" width="1208" height="568" rx="32" fill="none" stroke="#9FBBCD" stroke-width="6"/>
+  <g stroke="#1E292D" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="108" y="136" width="210" height="340" rx="20" fill="#9FBBCD"/>
+    <line x1="144" y1="196" x2="282" y2="196"/>
+    <line x1="144" y1="238" x2="256" y2="238"/>
+    <line x1="144" y1="280" x2="282" y2="280"/>
+    <line x1="144" y1="322" x2="244" y2="322"/>
+    <rect x="148" y="378" width="60" height="52" rx="10" fill="#F6F7F2"/>
+    <path d="M164 378 V360 A14 14 0 0 1 192 360 V378" fill="none"/>
+    <circle cx="178" cy="404" r="6" fill="#1E292D"/>
+
+    <rect x="356" y="168" width="210" height="340" rx="20" fill="#9FBBCD"/>
+    <line x1="392" y1="228" x2="530" y2="228"/>
+    <line x1="392" y1="270" x2="504" y2="270"/>
+    <line x1="392" y1="312" x2="530" y2="312"/>
+    <line x1="392" y1="354" x2="490" y2="354"/>
+    <rect x="396" y="410" width="60" height="52" rx="10" fill="#F6F7F2"/>
+    <path d="M412 410 V392 A14 14 0 0 1 440 392 V410" fill="none"/>
+    <circle cx="426" cy="436" r="6" fill="#1E292D"/>
+
+    <path d="M620 264 H758" fill="none" stroke-width="12"/>
+    <polygon points="750,236 802,264 750,292" fill="#1E292D" stroke="none"/>
+    <path d="M788 378 H650" fill="none" stroke="#9FBBCD" stroke-width="12"/>
+    <polygon points="658,350 606,378 658,406" fill="#9FBBCD" stroke="none"/>
+
+    <rect x="842" y="120" width="330" height="400" rx="24" fill="#F6F7F2"/>
+    <line x1="888" y1="184" x2="1126" y2="184"/>
+    <line x1="888" y1="230" x2="1084" y2="230"/>
+    <line x1="888" y1="276" x2="1126" y2="276"/>
+    <rect x="888" y="316" width="238" height="44" rx="10" fill="#9FBBCD"/>
+    <circle cx="924" cy="338" r="9" fill="#1E292D"/>
+    <line x1="954" y1="338" x2="1096" y2="338"/>
+    <path d="M960 448 A46 46 0 1 1 1052 448" fill="none" stroke-width="10"/>
+    <circle cx="1006" cy="448" r="14" fill="#9FBBCD"/>
+  </g>
+</svg>

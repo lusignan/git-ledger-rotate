@@ -1,0 +1,118 @@
+# git-ledger-rotate
+
+Lossless, Git `merge=union`-safe archival rotation and SHA-256 immutability guards for append-only Markdown ledgers (`DECISIONS.md`, `STATUS.md`, `CHANGELOG.md`, incident logs, and experiment journals).
+
+- **Pure Python 3.9+ stdlib** (`dependencies = []`, zero runtime dependencies, zero unconditional `tomllib` imports)
+- **Union-merge safe**: detects active Git worktrees and dormant unmerged branches whose `<merge-base>` lacks the first retained anchor record before rotating
+- **Lossless and atomic**: byte-for-byte record conservation assertion, CommonMark fenced-code-block immunity, preserved sentinel extraction, and atomic 3-file sibling-temp swap with full rollback
+- **Cryptographically sealed**: deterministic `ledger_frozen.toml` SHA-256 manifest, unlisted-shard detection, HEAD manifest immutability check in `pre-commit`, and dual-harness `PreToolUse` hooks for Antigravity and Claude Code
+
+## Why `merge=union` Needs a Retained Anchor
+
+Append-only Markdown ledgers commonly use `merge=union` in `.gitattributes` so concurrent branches appending entries at EOF merge cleanly without conflicts. However, pruning old entries from the top of the live ledger while another branch is still open creates a subtle resurrection hazard:
+
+```mermaid
+flowchart TD
+    A["Merge-base C0: Day 1, Day 2, Day 3"] --> B["Feature branch appends Day 4 (branch)"]
+    A --> C["Main appends Day 4 (main)"]
+    C --> D{"Rotation cutoff on main"}
+    D -->|"Unsafe: --through Day 3 (first retained = Day 4 main, NOT in C0)"| E["Top deletion hunk coalesces with EOF append hunk"]
+    E --> F["git merge --no-edit with merge=union RESURRECTS Day 1..3"]
+    D -->|"Safe: --through Day 2 (first retained = Day 3, PRESENT in C0)"| G["Unchanged Day 3 separates top deletion from EOF append"]
+    G --> H["git merge --no-edit keeps Day 3 + both Day 4 entries, ZERO resurrections"]
+```
+
+`git-ledger-rotate` enforces the **Retained Anchor Invariant**: for every unmerged branch `B`, its merge-base ledger `<merge-base(HEAD, B)>:<live_ledger>` must contain the first retained record header line verbatim. Active worktree branches that violate this invariant block rotation (`exit 2`) and report the exact latest safe `--through YYYY-MM-DD` cutoff.
+
+## Quick Start
+
+Install in editable or standard mode (Python 3.9+):
+
+```bash
+python3 -m pip install -e .
+```
+
+Or run directly from source without installation:
+
+```bash
+PYTHONPATH=src python3 -m git_ledger_rotate --plan
+```
+
+Configure `.gitattributes` for your live append-only ledger:
+
+```gitattributes
+docs/decisions/DECISIONS.md merge=union
+```
+
+Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) to `.agents/ledger-rotate.json` (or configure `[tool.git-ledger-rotate]` in `pyproject.toml`).
+
+## CLI Reference
+
+| Command | Description | Exit Codes |
+|---|---|---|
+| `git-ledger-rotate plan` (alias `--plan`) | Dry-run analysis of finished cutoffs, line counts, and Git branch hazards | `0` ok, `2` config/ledger error |
+| `git-ledger-rotate rotate --through YYYY-MM-DD` | Atomically archive contiguous head records dated `<= YYYY-MM-DD` | `0` ok, `2` safety/precondition refusal |
+| `git-ledger-rotate rotate --month YYYY-MM` | Atomically archive earliest finished calendar month `YYYY-MM` | `0` ok, `2` safety/precondition refusal |
+| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, unlisted shards, sentinels, and `max_live_lines` | `0` ok, `1` verify failure, `2` config error |
+| `git-ledger-rotate pre-commit` (alias `--pre-commit`) | Run `verify` plus `HEAD` frozen-manifest immutability check | `0` ok, `1` verify failure, `2` config error |
+
+Common flags on all subcommands: `--config PATH`, `--root DIR`, `--json`.
+Rotation flags: `--allow-today`, `--ignore-worktrees`.
+
+## Configuration Discovery Precedence
+
+1. Explicit `--config PATH` or `GIT_LEDGER_ROTATE_CONFIG` environment variable (`.json` or `.toml`)
+2. `<repo>/.agents/ledger-rotate.json`
+3. `<repo>/pyproject.toml` table `[tool.git-ledger-rotate]`
+4. Main repository `.agents/ledger-rotate.json` or `pyproject.toml` when invoked inside a linked Git worktree
+5. Built-in defaults (`docs/decisions/DECISIONS.md`, `max_live_lines = 5000`, `<!-- ledger:records -->`)
+
+## Hook & Pre-Commit Wiring
+
+### Git `.git/hooks/pre-commit`
+
+```bash
+#!/usr/bin/env sh
+exec python3 hooks/ledger_guard.py --pre-commit
+```
+
+### Antigravity Plugin (`plugin.json` / `hooks.json`)
+
+The repository ships a ready-to-use Antigravity plugin bundle (`plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/append-only-ledger/SKILL.md`). `hooks/ledger_guard.py` auto-detects Antigravity `PreToolUse` payloads:
+- Denies mutations to any shard listed in `ledger_frozen.toml` (`rule_id = "ledger.frozen_shard_immutable"`)
+- Emits a non-blocking advisory warning when `live_ledger` exceeds `max_live_lines` (`rule_id = "ledger.live_line_cap_advisory"`)
+- Fails open on malformed JSON or configuration errors
+
+### Claude Code `PreToolUse` Settings
+
+Add to `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 hooks/ledger_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+## Architecture & Verification
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the parser state machine, atomic 3-file swap protocol, pure-stdlib TOML codec, and benchmark methodology.
+
+Run tests and latency benchmarks locally:
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0
+```

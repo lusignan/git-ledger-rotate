@@ -1,0 +1,12 @@
+{
+  "name": "git-ledger-rotate",
+  "version": "0.1.0",
+  "description": "Lossless, union-merge-safe archival rotation and SHA-256 immutability guards for append-only Markdown ledgers in Git.",
+  "author": {
+    "name": "Zac de Lusignan"
+  },
+  "license": "MIT",
+  "hooks": "./hooks.json",
+  "skills": "./skills",
+  "rules": "./rules"
+}

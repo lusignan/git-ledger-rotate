@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from git_ledger_rotate.config import (
+    FrozenShardEntry,
+    LedgerConfig,
+    LedgerError,
+    load_config,
+    parse_frozen_manifest,
+)
+from git_ledger_rotate.parser import _sparse_candidate_lines
+
+_POINTER_BULLET_RE = re.compile(r"^\s*-\s+Frozen shard:\s+(\S+)\s+\(")
+
+
+@dataclass(frozen=True)
+class VerifyIssue:
+    """One integrity, immutability, sentinel, or line-cap verification failure."""
+
+    code: str
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "code": self.code,
+            "path": self.path,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class VerifyReport:
+    """Result of verifying frozen shards, manifest integrity, sentinels, and live line cap."""
+
+    ok: bool
+    checked_shards: int
+    live_lines: int
+    max_live_lines: int
+    issues: tuple[VerifyIssue, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "checked_shards": self.checked_shards,
+            "live_lines": self.live_lines,
+            "max_live_lines": self.max_live_lines,
+            "issues": [issue.to_dict() for issue in self.issues],
+        }
+
+    def format_text(self) -> str:
+        if self.ok:
+            return (
+                f"OK: verified {self.checked_shards} frozen shard(s); "
+                f"live ledger has {self.live_lines}/{self.max_live_lines} lines."
+            )
+        lines: list[str] = [
+            f"FAILED: {len(self.issues)} ledger verification issue(s) found "
+            f"(checked {self.checked_shards} shard(s), live lines {self.live_lines}/{self.max_live_lines}):"
+        ]
+        for issue in self.issues:
+            lines.append(f"  - [{issue.code}] {issue.path}: {issue.message}")
+        return "\n".join(lines)
+
+
+def _read_git_head_file(root: Path, rel_posix: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD:{rel_posix}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (FileNotFoundError, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _scan_live_ledger(
+    live_text: str,
+    sentinel_set: frozenset[str],
+) -> tuple[int, set[str], list[str]]:
+    """Single-pass non-fenced scanner for line count, preserved sentinels, and shard pointer bullets."""
+    raw_lines = live_text.splitlines()
+    found_sentinels: set[str] = set()
+    referenced_shards: list[str] = []
+    has_fences = "```" in live_text
+    has_pointer = "Frozen shard:" in live_text
+    sentinel_firsts = frozenset(tok[0] for tok in sentinel_set if tok)
+
+    nl_count = live_text.count("\n")
+    expected_lf_lines = (nl_count if live_text.endswith("\n") else nl_count + 1) if live_text else 0
+    use_sparse = (
+        len(raw_lines) == expected_lf_lines
+        and ("\r" not in live_text or live_text.count("\r") == live_text.count("\r\n"))
+    )
+    if use_sparse:
+        needles: list[str] = []
+        if has_fences:
+            needles.append("```")
+        if has_pointer:
+            needles.append("Frozen shard:")
+        needles.extend(sentinel_set)
+        scan_indices = _sparse_candidate_lines(
+            live_text,
+            tuple(needles),
+            include_iso_20_dates=False,
+        )
+    else:
+        scan_indices = list(range(len(raw_lines)))
+
+    fence_len = 0
+    for idx in scan_indices:
+        line = raw_lines[idx]
+        if has_fences and "```" in line:
+            stripped_leading = line.lstrip(" ")
+            if len(line) - len(stripped_leading) <= 3 and stripped_leading.startswith("```"):
+                tick_count = len(stripped_leading) - len(stripped_leading.lstrip("`"))
+                if fence_len == 0:
+                    fence_len = tick_count
+                    continue
+                if tick_count >= fence_len and not stripped_leading[tick_count:].strip():
+                    fence_len = 0
+                    continue
+        if fence_len > 0:
+            continue
+        if sentinel_firsts and line:
+            first_ch = line[0]
+            if first_ch in sentinel_firsts or first_ch in (" ", "\t"):
+                stripped = line.strip()
+                if stripped in sentinel_set:
+                    found_sentinels.add(stripped)
+        if has_pointer and "Frozen shard:" in line:
+            match = _POINTER_BULLET_RE.match(line)
+            if match is not None:
+                referenced_shards.append(match.group(1).replace("\\", "/"))
+
+    return len(raw_lines), found_sentinels, referenced_shards
+
+
+def verify_repository(
+    root: Path,
+    cfg: LedgerConfig | None = None,
+    *,
+    check_git_head_immutability: bool = False,
+) -> VerifyReport:
+    """Verify frozen manifest SHA-256 hashes, unlisted shards, sentinels, and live line cap."""
+    effective_cfg = cfg if cfg is not None else load_config(root)
+    issues: list[VerifyIssue] = []
+
+    manifest_path = root / effective_cfg.frozen_manifest
+    manifest_entries: tuple[FrozenShardEntry, ...] = ()
+    listed_paths: set[str] = set()
+    listed_sha_by_path: dict[str, str] = {}
+
+    # 1. Parse frozen manifest if present.
+    if manifest_path.is_file():
+        try:
+            manifest_text = manifest_path.read_text(encoding="utf-8")
+            manifest_entries = parse_frozen_manifest(manifest_text)
+        except (LedgerError, UnicodeDecodeError, OSError) as exc:
+            issues.append(
+                VerifyIssue(
+                    code="invalid_manifest",
+                    path=effective_cfg.frozen_manifest,
+                    message=f"Malformed frozen manifest: {exc}",
+                )
+            )
+        else:
+            for entry in manifest_entries:
+                if entry.path in listed_paths:
+                    issues.append(
+                        VerifyIssue(
+                            code="duplicate_shard",
+                            path=entry.path,
+                            message=f"Duplicate shard entry in {effective_cfg.frozen_manifest}: {entry.path}",
+                        )
+                    )
+                else:
+                    listed_paths.add(entry.path)
+                    listed_sha_by_path[entry.path] = entry.sha256
+
+    # 2. Recompute SHA-256 for every listed frozen shard.
+    for entry in manifest_entries:
+        shard_file = root / entry.path
+        if not shard_file.is_file():
+            issues.append(
+                VerifyIssue(
+                    code="missing_shard",
+                    path=entry.path,
+                    message=f"Sealed shard listed in {effective_cfg.frozen_manifest} is missing on disk.",
+                )
+            )
+            continue
+        actual_sha = hashlib.sha256(shard_file.read_bytes()).hexdigest()
+        if actual_sha != entry.sha256:
+            issues.append(
+                VerifyIssue(
+                    code="sha256_mismatch",
+                    path=entry.path,
+                    message=(
+                        f"Frozen shard SHA-256 mismatch (expected {entry.sha256}, actual {actual_sha}). "
+                        f"Restore the immutable shard and append corrections to {effective_cfg.live_ledger}."
+                    ),
+                )
+            )
+
+    # 3. Detect unlisted shards on disk under archive_dir.
+    shard_name_re = re.compile(
+        rf"^{re.escape(effective_cfg.archive_prefix)}_"
+        r"(?:20\d{2}-\d{2}-\d{2}_to_20\d{2}-\d{2}-\d{2}|20\d{2}-\d{2})\.md$"
+    )
+    archive_dir_path = (
+        root if effective_cfg.archive_dir in ("", ".") else root / effective_cfg.archive_dir
+    )
+    unlisted_reported: set[str] = set()
+    if archive_dir_path.is_dir():
+        try:
+            dir_entries = sorted(os.scandir(archive_dir_path), key=lambda e: e.name)
+        except OSError:
+            dir_entries = []
+        for dir_entry in dir_entries:
+            if not dir_entry.is_file():
+                continue
+            if shard_name_re.match(dir_entry.name):
+                rel_shard = (
+                    dir_entry.name
+                    if effective_cfg.archive_dir in ("", ".")
+                    else f"{effective_cfg.archive_dir}/{dir_entry.name}"
+                )
+                if rel_shard not in listed_paths and rel_shard not in unlisted_reported:
+                    unlisted_reported.add(rel_shard)
+                    issues.append(
+                        VerifyIssue(
+                            code="unlisted_shard",
+                            path=rel_shard,
+                            message=(
+                                f"Shard file on disk is not registered in "
+                                f"{effective_cfg.frozen_manifest}."
+                            ),
+                        )
+                    )
+
+    # 4. Enforce append-only manifest immutability against Git HEAD when requested.
+    if check_git_head_immutability:
+        head_manifest_text = _read_git_head_file(root, effective_cfg.frozen_manifest)
+        if head_manifest_text is not None:
+            try:
+                head_entries = parse_frozen_manifest(head_manifest_text)
+            except LedgerError:
+                head_entries = ()
+            if head_entries and not manifest_path.is_file():
+                issues.append(
+                    VerifyIssue(
+                        code="manifest_tampered",
+                        path=effective_cfg.frozen_manifest,
+                        message=(
+                            f"Frozen manifest {effective_cfg.frozen_manifest} was deleted after "
+                            "sealing shards in HEAD."
+                        ),
+                    )
+                )
+            else:
+                for head_entry in head_entries:
+                    wt_sha = listed_sha_by_path.get(head_entry.path)
+                    if wt_sha is None:
+                        issues.append(
+                            VerifyIssue(
+                                code="manifest_tampered",
+                                path=head_entry.path,
+                                message=(
+                                    f"Previously sealed shard {head_entry.path} from HEAD was "
+                                    f"removed from {effective_cfg.frozen_manifest}."
+                                ),
+                            )
+                        )
+                    elif wt_sha != head_entry.sha256:
+                        issues.append(
+                            VerifyIssue(
+                                code="manifest_tampered",
+                                path=head_entry.path,
+                                message=(
+                                    f"Sealed shard {head_entry.path} sha256 in "
+                                    f"{effective_cfg.frozen_manifest} was altered relative to HEAD "
+                                    f"(HEAD={head_entry.sha256}, working_tree={wt_sha})."
+                                ),
+                            )
+                        )
+
+    # 5. Verify live ledger presence, referenced shards, preserved sentinels, and line cap.
+    live_path = root / effective_cfg.live_ledger
+    live_lines = 0
+    if not live_path.is_file():
+        issues.append(
+            VerifyIssue(
+                code="missing_live_ledger",
+                path=effective_cfg.live_ledger,
+                message=f"Live ledger file is missing on disk: {effective_cfg.live_ledger}",
+            )
+        )
+    else:
+        live_text = live_path.read_text(encoding="utf-8")
+        sentinel_set = frozenset(effective_cfg.preserved_sentinels)
+        live_lines, found_sentinels, referenced_shards = _scan_live_ledger(live_text, sentinel_set)
+
+        for ref_path in referenced_shards:
+            if ref_path not in listed_paths and ref_path not in unlisted_reported:
+                unlisted_reported.add(ref_path)
+                issues.append(
+                    VerifyIssue(
+                        code="unlisted_shard",
+                        path=ref_path,
+                        message=(
+                            f"Shard referenced in {effective_cfg.live_ledger} is not sealed in "
+                            f"{effective_cfg.frozen_manifest}."
+                        ),
+                    )
+                )
+
+        for sentinel in effective_cfg.preserved_sentinels:
+            if sentinel and sentinel not in found_sentinels:
+                issues.append(
+                    VerifyIssue(
+                        code="missing_sentinel",
+                        path=effective_cfg.live_ledger,
+                        message=(
+                            f"Required preserved sentinel missing outside code fences in "
+                            f"{effective_cfg.live_ledger}: {sentinel}"
+                        ),
+                    )
+                )
+
+        if live_lines > effective_cfg.max_live_lines:
+            issues.append(
+                VerifyIssue(
+                    code="line_cap_exceeded",
+                    path=effective_cfg.live_ledger,
+                    message=(
+                        f"Live ledger has {live_lines} lines, exceeding max_live_lines="
+                        f"{effective_cfg.max_live_lines}. Run: git-ledger-rotate --plan"
+                    ),
+                )
+            )
+
+    return VerifyReport(
+        ok=len(issues) == 0,
+        checked_shards=len(manifest_entries),
+        live_lines=live_lines,
+        max_live_lines=effective_cfg.max_live_lines,
+        issues=tuple(issues),
+    )
