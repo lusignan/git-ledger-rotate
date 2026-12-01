@@ -51,9 +51,9 @@ Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) 
 | Command | Description | Exit Codes |
 |---|---|---|
 | `git-ledger-rotate plan` (alias `--plan`) | Dry-run analysis of finished cutoffs, line counts, and Git branch hazards | `0` ok, `2` config/ledger error |
-| `git-ledger-rotate rotate --through YYYY-MM-DD` | Atomically archive contiguous head records dated `<= YYYY-MM-DD` | `0` ok, `2` safety/precondition refusal |
-| `git-ledger-rotate rotate --month YYYY-MM` | Atomically archive earliest finished calendar month `YYYY-MM` | `0` ok, `2` safety/precondition refusal |
-| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds/chronology, resurrection checks, pointer sync, unlisted shards, sentinels, and `max_live_lines` | `0` ok, `1` verify failure, `2` config error |
+| `git-ledger-rotate rotate --through YYYY-MM-DD` | Atomically archive contiguous head records dated `<= YYYY-MM-DD` into `<prefix>_YYYY-MM-DD_to_YYYY-MM-DD.md` | `0` ok, `2` safety/precondition refusal |
+| `git-ledger-rotate rotate --month YYYY-MM` | Atomically archive earliest finished calendar month `YYYY-MM` (including remainder-of-month splits after an earlier intra-month `--through` shard) into `<prefix>_YYYY-MM.md` | `0` ok, `2` safety/precondition refusal |
+| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds/chronology (allowing `span_start == prev_end` boundary handoffs with disjoint headers), resurrection checks, pointer sync, unlisted shards, sentinels, and `max_live_lines` | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate pre-commit` (alias `--pre-commit`) | Run `verify` plus `HEAD` frozen-manifest immutability check | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate search PATTERN` | Search dated records chronologically across all sealed shards and the live ledger (`--regex`, `-i`/`--ignore-case`, `--since`, `--until`) | `0` ok, `2` invalid pattern/range/manifest or missing shard |
 
@@ -64,6 +64,8 @@ Opt-in config booleans (default `false` for backwards compatibility):
 - `enforce_pre_merge_anchor_check`: enable `PreToolUse` shell inspection for `git merge` commands (`run_command`, `Bash`) to deny merges lacking the first retained anchor (`ledger.pre_merge_anchor_missing`) with a safe recovery recipe.
 
 Verification issue codes reported by `verify` and `pre-commit`: `invalid_manifest`, `duplicate_shard`, `missing_shard`, `sha256_mismatch`, `shard_date_mismatch`, `overlapping_shard_dates`, `unlisted_shard`, `manifest_tampered`, `missing_live_ledger`, `missing_shard_pointer`, `orphan_shard_pointer`, `resurrected_sealed_record`, `missing_sentinel`, and `line_cap_exceeded`.
+
+Note on intra-month splits and remainder shards: a repository may rotate an intra-month slice with `--through 2026-11-11` (`<prefix>_2026-11-01_to_2026-11-11.md`) and later seal the remainder of that month with `--month 2026-11` (`<prefix>_2026-11.md`). Both `rotate` and `verify` permit consecutive shards sharing a single boundary date (`span_start == prev_end`, e.g., a late-merged `2026-11-11` entry) if and only if their record header lines are strictly disjoint, while rejecting interior overlaps (`span_start < prev_end`), reversed chronology (`span_start < prev_start`), and cross-shard duplicate record headers as `overlapping_shard_dates`.
 
 ## Configuration Discovery Precedence
 

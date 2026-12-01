@@ -30,6 +30,7 @@ from git_ledger_rotate.parser import (
     check_unfinished_period,
     get_today_local,
     parse_ledger,
+    scan_shard_headers,
     split_for_rotation,
     update_fence_state,
     validate_iso_date,
@@ -584,20 +585,41 @@ def rotate_ledger(
         )
 
     for prev in existing_entries:
-        if first_day <= prev.last_date and prev.first_date <= last_day:
+        if first_day < prev.first_date:
             raise LedgerError(
-                f"Proposed shard range [{first_day} .. {last_day}] overlaps already-sealed shard "
+                f"Proposed shard range [{first_day} .. {last_day}] precedes already-sealed shard "
                 f"'{prev.path}' [{prev.first_date} .. {prev.last_date}].",
                 exit_code=2,
                 rule_id="ledger.overlapping_shard_dates",
             )
-        if first_day <= prev.last_date:
+        if first_day < prev.last_date:
             raise LedgerError(
-                f"Proposed shard start date {first_day} is not strictly after already-sealed shard "
+                f"Proposed shard start date {first_day} precedes already-sealed shard "
                 f"'{prev.path}' last_date {prev.last_date}.",
                 exit_code=2,
                 rule_id="ledger.overlapping_shard_dates",
             )
+
+    if existing_entries:
+        moved_hdrs = {rec.raw_lines[0].rstrip("\r\n") for rec in moved_records}
+        valid_date_cache: dict[str, bool] = {}
+        for prev in existing_entries:
+            prev_file = root / prev.path
+            if not prev_file.is_file():
+                continue
+            prev_text = prev_file.read_text(encoding="utf-8", errors="replace")
+            for start_line, _iso_date, hdr in scan_shard_headers(
+                prev_text,
+                effective_cfg,
+                valid_date_cache,
+            ):
+                if hdr in moved_hdrs:
+                    raise LedgerError(
+                        f"Proposed rotation duplicates record header {hdr!r} already sealed in "
+                        f"'{prev.path}':{start_line}.",
+                        exit_code=2,
+                        rule_id="ledger.overlapping_shard_dates",
+                    )
 
     split_result = split_for_rotation(parsed, split_idx, effective_cfg)
 

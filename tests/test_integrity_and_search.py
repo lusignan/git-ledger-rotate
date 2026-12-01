@@ -151,14 +151,15 @@ class IntegrityAndSearchTests(unittest.TestCase):
             live_path.write_text(
                 "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
                 "### 2026-01-10 - Entry A\n- Body.\n\n"
+                "### 2026-01-15 - Entry A2\n- Body.\n\n"
                 "### 2026-01-20 - Entry B\n- Body.\n\n",
                 encoding="utf-8",
             )
             rotate_ledger(root, cfg, through="2026-01-15", today="2026-02-01")
-            # Re-insert an overlapping date (2026-01-10..2026-01-18) at head.
+            # Re-insert an interior overlapping date (2026-01-12 < 2026-01-15) at head.
             live_path.write_text(
                 "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
-                "### 2026-01-10 - Late Backfill\n- Body.\n\n"
+                "### 2026-01-12 - Late Backfill\n- Body.\n\n"
                 "### 2026-01-18 - Mid Jan\n- Body.\n\n"
                 "### 2026-01-20 - Entry B\n- Body.\n\n",
                 encoding="utf-8",
@@ -192,17 +193,17 @@ class IntegrityAndSearchTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Shard 1: filename says 2026-01, manifest says 2026-01-01..2026-01-31, actual has 2026-02-01.
+            # Shard 1: filename says 2026-01, manifest says 2026-01-01..2026-01-31, actual has 2026-02-05.
             s1_rel = "docs/decisions/decisions_2026-01.md"
             s1_bytes = (
-                "# Frozen Ledger Shard: decisions [2026-01-01 .. 2026-02-01]\n\n"
+                "# Frozen Ledger Shard: decisions [2026-01-01 .. 2026-02-05]\n\n"
                 "<!-- ledger:records -->\n"
                 "### 2026-01-10 - Jan Rec\n- Body.\n"
-                "### 2026-02-01 - Leaked Feb Rec\n- Body.\n"
+                "### 2026-02-05 - Leaked Feb Rec\n- Body.\n"
             ).encode("utf-8")
             (root / s1_rel).write_bytes(s1_bytes)
 
-            # Shard 2: overlaps Shard 1 (2026-02-01..2026-02-15).
+            # Shard 2: interior overlap with Shard 1 (2026-02-01 < 2026-02-05).
             s2_rel = "docs/decisions/decisions_2026-02-01_to_2026-02-15.md"
             s2_bytes = (
                 "# Frozen Ledger Shard: decisions [2026-02-01 .. 2026-02-15]\n\n"
@@ -241,6 +242,174 @@ class IntegrityAndSearchTests(unittest.TestCase):
             codes = {i.code for i in rep.issues}
             self.assertIn("shard_date_mismatch", codes)
             self.assertIn("overlapping_shard_dates", codes)
+
+    def test_remainder_of_month_and_boundary_day_handoff(self) -> None:
+        # 1. Intra-month range shard followed by remainder-of-month shard sharing boundary day cleanly.
+        with tempfile.TemporaryDirectory(prefix="glr-rem-ok-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-11-01 - Early Nov Decision\n- Detail 1.\n\n"
+                "### 2026-11-11 - Morning Nov 11 Decision\n- Detail 2.\n\n"
+                "### 2026-12-02 - Dec Live Entry\n- Detail 3.\n\n",
+                encoding="utf-8",
+            )
+            rot1 = rotate_ledger(root, cfg, through="2026-11-11", today="2026-12-01")
+            self.assertEqual(rot1.shard_path, "docs/decisions/decisions_2026-11-01_to_2026-11-11.md")
+
+            # Simulate late-merged concurrent entry on boundary day 2026-11-11 + later Nov entry.
+            live_path.write_text(
+                "# Decisions\n"
+                f"- Frozen shard: {rot1.shard_path} "
+                f"(2026-11-01.. 2026-11-11, sha256={rot1.shard_sha256[:12]}...)\n"
+                "<!-- ledger:records -->\n"
+                "<!-- ledger:sentinel -->\n"
+                "### 2026-11-11 - Late Merged Afternoon Decision\n- Detail 2b.\n\n"
+                "### 2026-11-25 - End of Month Decision\n- Detail 2c.\n\n"
+                "### 2026-12-02 - Dec Live Entry\n- Detail 3.\n\n",
+                encoding="utf-8",
+            )
+            rot2 = rotate_ledger(root, cfg, month="2026-11", today="2026-12-05")
+            self.assertEqual(rot2.shard_path, "docs/decisions/decisions_2026-11.md")
+            self.assertEqual(rot2.first_date, "2026-11-11")
+            self.assertEqual(rot2.last_date, "2026-11-25")
+
+            rep_ok = verify_repository(root, cfg)
+            self.assertTrue(rep_ok.ok, rep_ok.format_text())
+            self.assertEqual(rep_ok.checked_shards, 2)
+            self.assertEqual(rep_ok.issues, ())
+
+            # Attempting to rotate another shard with a duplicate sealed header is refused.
+            live_path.write_text(
+                live_path.read_text(encoding="utf-8").replace(
+                    "### 2026-12-02 - Dec Live Entry",
+                    "### 2026-11-25 - End of Month Decision\n- Duplicate.\n\n"
+                    "### 2026-12-02 - Dec Live Entry",
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(LedgerError) as dup_rot_ctx:
+                rotate_ledger(root, cfg, through="2026-11-25", today="2026-12-05")
+            self.assertEqual(dup_rot_ctx.exception.exit_code, 2)
+            self.assertEqual(dup_rot_ctx.exception.rule_id, "ledger.overlapping_shard_dates")
+
+        # 2. span_start == prev_end with duplicated record header across the two shards fails closed.
+        with tempfile.TemporaryDirectory(prefix="glr-rem-dup-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            (root / cfg.archive_dir).mkdir(parents=True)
+            (root / cfg.live_ledger).write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-12-02 - Live\n- Ok.\n",
+                encoding="utf-8",
+            )
+            s1_rel = "docs/decisions/decisions_2026-11-01_to_2026-11-11.md"
+            s1_bytes = (
+                "# Frozen Ledger Shard: decisions [2026-11-01 .. 2026-11-11]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2026-11-01 - First Entry\n- Body.\n"
+                "### 2026-11-11 - Shared Duplicate Header\n- Body.\n"
+            ).encode("utf-8")
+            (root / s1_rel).write_bytes(s1_bytes)
+
+            s2_rel = "docs/decisions/decisions_2026-11.md"
+            s2_bytes = (
+                "# Frozen Ledger Shard: decisions [2026-11-11 .. 2026-11-30]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2026-11-11 - Shared Duplicate Header\n- Resealed duplicate.\n"
+                "### 2026-11-30 - Month Tail\n- Body.\n"
+            ).encode("utf-8")
+            (root / s2_rel).write_bytes(s2_bytes)
+
+            entries = [
+                FrozenShardEntry(
+                    path=s1_rel,
+                    first_date="2026-11-01",
+                    last_date="2026-11-11",
+                    records=2,
+                    lines=7,
+                    sha256=hashlib.sha256(s1_bytes).hexdigest(),
+                    frozen_at="2026-12-01T00:00:00Z",
+                ),
+                FrozenShardEntry(
+                    path=s2_rel,
+                    first_date="2026-11-11",
+                    last_date="2026-11-30",
+                    records=2,
+                    lines=7,
+                    sha256=hashlib.sha256(s2_bytes).hexdigest(),
+                    frozen_at="2026-12-01T00:00:00Z",
+                ),
+            ]
+            (root / cfg.frozen_manifest).write_text(
+                serialize_frozen_manifest(entries),
+                encoding="utf-8",
+            )
+            rep_dup = verify_repository(root, cfg)
+            self.assertFalse(rep_dup.ok)
+            dup_issues = [i for i in rep_dup.issues if i.code == "overlapping_shard_dates"]
+            self.assertEqual(len(dup_issues), 1)
+            self.assertIn("Shared Duplicate Header", dup_issues[0].message)
+            self.assertIn(s1_rel, dup_issues[0].message)
+
+        # 3. Strict interior overlap (2026-11-10 < 2026-11-11) with disjoint headers still fails closed.
+        with tempfile.TemporaryDirectory(prefix="glr-rem-int-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            (root / cfg.archive_dir).mkdir(parents=True)
+            (root / cfg.live_ledger).write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-12-02 - Live\n- Ok.\n",
+                encoding="utf-8",
+            )
+            s1_rel = "docs/decisions/decisions_2026-11-01_to_2026-11-11.md"
+            s1_bytes = (
+                "# Frozen Ledger Shard: decisions [2026-11-01 .. 2026-11-11]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2026-11-01 - First Entry\n- Body.\n"
+                "### 2026-11-11 - Mid Month Boundary\n- Body.\n"
+            ).encode("utf-8")
+            (root / s1_rel).write_bytes(s1_bytes)
+
+            s2_rel = "docs/decisions/decisions_2026-11.md"
+            s2_bytes = (
+                "# Frozen Ledger Shard: decisions [2026-11-10 .. 2026-11-30]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2026-11-10 - Interior Overlap Entry\n- Body.\n"
+                "### 2026-11-30 - Month Tail\n- Body.\n"
+            ).encode("utf-8")
+            (root / s2_rel).write_bytes(s2_bytes)
+
+            entries = [
+                FrozenShardEntry(
+                    path=s1_rel,
+                    first_date="2026-11-01",
+                    last_date="2026-11-11",
+                    records=2,
+                    lines=7,
+                    sha256=hashlib.sha256(s1_bytes).hexdigest(),
+                    frozen_at="2026-12-01T00:00:00Z",
+                ),
+                FrozenShardEntry(
+                    path=s2_rel,
+                    first_date="2026-11-10",
+                    last_date="2026-11-30",
+                    records=2,
+                    lines=7,
+                    sha256=hashlib.sha256(s2_bytes).hexdigest(),
+                    frozen_at="2026-12-01T00:00:00Z",
+                ),
+            ]
+            (root / cfg.frozen_manifest).write_text(
+                serialize_frozen_manifest(entries),
+                encoding="utf-8",
+            )
+            rep_int = verify_repository(root, cfg)
+            self.assertFalse(rep_int.ok)
+            self.assertTrue(any(i.code == "overlapping_shard_dates" for i in rep_int.issues))
 
     def test_pointer_sync_opt_in_vs_default_and_no_marker_shard_parsing(self) -> None:
         with tempfile.TemporaryDirectory(prefix="glr-ptrs-") as tmp_dir:

@@ -164,17 +164,20 @@ def _check_span_overlap(
     prior_spans: list[tuple[str, str, str]],
 ) -> str | None:
     for prev_path, prev_start, prev_end in prior_spans:
-        if span_start <= prev_end and prev_start <= span_end:
+        if span_start < prev_start:
+            return (
+                f"Shard date range [{span_start}..{span_end}] precedes prior sealed shard "
+                f"'{prev_path}' [{prev_start}..{prev_end}] (reversed chronology)."
+            )
+        if span_start < prev_end and prev_start < span_end:
             return (
                 f"Shard date range [{span_start}..{span_end}] overlaps prior sealed shard "
                 f"'{prev_path}' [{prev_start}..{prev_end}]."
             )
-    if prior_spans:
-        last_path, _last_start, last_end = prior_spans[-1]
-        if span_start <= last_end:
+        if span_start < prev_end:
             return (
-                f"Shard start date {span_start} is not strictly after prior sealed shard "
-                f"'{last_path}' end date {last_end}."
+                f"Shard start date {span_start} precedes prior sealed shard "
+                f"'{prev_path}' end date {prev_end}."
             )
     return None
 
@@ -288,9 +291,26 @@ def verify_repository(
 
         shard_text = shard_bytes.decode("utf-8", errors="replace")
         shard_headers = scan_shard_headers(shard_text, effective_cfg, valid_date_cache)
-        for start_line, _iso_date, hdr in shard_headers:
-            if hdr not in sealed_headers:
-                sealed_headers[hdr] = (entry.path, start_line)
+        if not is_duplicate:
+            for start_line, _iso_date, hdr in shard_headers:
+                prior_origin = sealed_headers.get(hdr)
+                if prior_origin is not None:
+                    origin_shard, origin_line = prior_origin
+                    hdr_sha = hashlib.sha256(hdr.encode("utf-8")).hexdigest()[:12]
+                    issues.append(
+                        VerifyIssue(
+                            code="overlapping_shard_dates",
+                            path=entry.path,
+                            message=(
+                                f"Line {start_line} duplicates sealed record header {hdr!r} "
+                                f"(sha256={hdr_sha}) already archived in "
+                                f"'{origin_shard}':{origin_line}."
+                            ),
+                        )
+                    )
+            for start_line, _iso_date, hdr in shard_headers:
+                if hdr not in sealed_headers:
+                    sealed_headers[hdr] = (entry.path, start_line)
 
         shard_name = PurePosixPath(entry.path).name
         m_range = range_name_re.match(shard_name)
