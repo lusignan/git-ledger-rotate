@@ -25,6 +25,10 @@ def main(argv: list[str] | None = None) -> int:
         idx = args.index("--pre-commit")
         remaining = [*args[:idx], *args[idx + 1 :]]
         return cli_main(["pre-commit", *remaining])
+    if "--verify" in args:
+        idx = args.index("--verify")
+        remaining = [*args[:idx], *args[idx + 1 :]]
+        return cli_main(["verify", *remaining])
 
     raw = sys.stdin.read()
     try:

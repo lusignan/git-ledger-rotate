@@ -8,11 +8,12 @@ from pathlib import Path
 
 from git_ledger_rotate.archiver import plan_rotation, rotate_ledger
 from git_ledger_rotate.config import LedgerError, load_config, resolve_repo_root
+from git_ledger_rotate.search import search_ledgers
 from git_ledger_rotate.verify import verify_repository
 
 __version__ = "0.1.0"
 
-_SUBCOMMANDS = frozenset({"plan", "rotate", "verify", "pre-commit"})
+_SUBCOMMANDS = frozenset({"plan", "rotate", "verify", "pre-commit", "search"})
 
 
 def _normalize_argv(argv: Sequence[str]) -> list[str]:
@@ -103,6 +104,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(p_precommit)
 
+    p_search = subparsers.add_parser(
+        "search",
+        help="Search dated records chronologically across sealed frozen shards and the live ledger.",
+    )
+    _add_common_flags(p_search)
+    p_search.add_argument("pattern", type=str, help="Substring or regular expression pattern to search.")
+    p_search.add_argument(
+        "--regex",
+        action="store_true",
+        help="Interpret pattern as a Python regular expression.",
+    )
+    p_search.add_argument(
+        "-i",
+        "--ignore-case",
+        action="store_true",
+        help="Perform case-insensitive matching.",
+    )
+    p_search.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Include only records dated >= YYYY-MM-DD.",
+    )
+    p_search.add_argument(
+        "--until",
+        type=str,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Include only records dated <= YYYY-MM-DD.",
+    )
+
     return parser
 
 
@@ -160,6 +193,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 sys.stderr.write(verify_rep.format_text() + "\n")
             return 0 if verify_rep.ok else 1
+
+        if ns.command == "search":
+            search_rep = search_ledgers(
+                root,
+                cfg,
+                pattern=ns.pattern,
+                regex=bool(ns.regex),
+                ignore_case=bool(ns.ignore_case),
+                since=ns.since,
+                until=ns.until,
+            )
+            if use_json:
+                sys.stdout.write(json.dumps(search_rep.to_dict(), indent=2) + "\n")
+            else:
+                text_out = search_rep.format_text()
+                if text_out:
+                    sys.stdout.write(text_out + "\n")
+            return 0
 
         raise LedgerError(f"Unknown command: {ns.command}", exit_code=2, rule_id="ledger.unknown_command")
     except LedgerError as exc:

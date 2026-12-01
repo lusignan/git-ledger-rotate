@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -13,6 +14,7 @@ from git_ledger_rotate.config import (
     parse_frozen_manifest,
     resolve_repo_root,
 )
+from git_ledger_rotate.git_safety import check_merge_anchor_safety
 
 ANTIGRAVITY_MUTATION_TOOLS = frozenset(
     {
@@ -31,6 +33,35 @@ CLAUDE_CODE_MUTATION_TOOLS = frozenset(
         "NotebookEdit",
     }
 )
+ANTIGRAVITY_SHELL_TOOLS = frozenset({"run_command", "execute_command", "bash", "shell"})
+CLAUDE_CODE_SHELL_TOOLS = frozenset({"Bash"})
+
+_SHELL_CMD_KEYS = ("CommandLine", "command", "cmd", "Command")
+_GIT_GLOBAL_VALUE_OPTS = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+    }
+)
+_GIT_MERGE_VALUE_OPTS = frozenset(
+    {
+        "-s",
+        "--strategy",
+        "-X",
+        "--strategy-option",
+        "-m",
+        "-F",
+        "--file",
+        "--into-name",
+        "--cleanup",
+    }
+)
+_GIT_MERGE_ABORT_FLAGS = frozenset({"--abort", "--continue", "--quit", "-h", "--help"})
 
 _ANTIGRAVITY_PATH_KEYS = (
     "Path",
@@ -208,6 +239,288 @@ def _to_rel_posix(root: Path, target: Path) -> str | None:
     return rel.as_posix()
 
 
+def _extract_shell_command(args: Mapping[str, Any]) -> str | None:
+    for key in _SHELL_CMD_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _resolve_initial_cwd(payload: Mapping[str, Any]) -> Path:
+    cwd_raw = payload.get("cwd")
+    if isinstance(cwd_raw, str) and cwd_raw.strip():
+        return Path(cwd_raw).resolve()
+    ws_raw = payload.get("workspacePaths")
+    if isinstance(ws_raw, list):
+        for entry in ws_raw:
+            if isinstance(entry, str) and entry.strip():
+                return Path(entry).resolve()
+    return Path.cwd().resolve()
+
+
+def _parse_shell_segments(raw_cmd: str) -> list[list[str]] | None:
+    try:
+        lexer = shlex.shlex(raw_cmd, posix=True, punctuation_chars=";&|")
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok and all(ch in ";&|" for ch in tok):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _extract_cd_target(tokens: Sequence[str]) -> str | None:
+    if not tokens or tokens[0] != "cd":
+        return None
+    for tok in tokens[1:]:
+        if tok in ("-L", "-P", "--"):
+            continue
+        if tok == "-" or tok.startswith("$") or tok.startswith("~"):
+            return None
+        return tok
+    return None
+
+
+def _parse_git_segment(tokens: Sequence[str], base_cwd: Path) -> tuple[str, list[str], Path] | None:
+    idx = 0
+    n_tok = len(tokens)
+    while idx < n_tok:
+        tok = tokens[idx]
+        if tok in ("env", "command", "exec", "nohup", "time"):
+            idx += 1
+            if tok == "env":
+                while idx < n_tok and (
+                    tokens[idx].startswith("-")
+                    or ("=" in tokens[idx] and not tokens[idx].startswith("-"))
+                ):
+                    if tokens[idx] in ("-u", "--unset", "-C", "--chdir") and idx + 1 < n_tok:
+                        idx += 2
+                    else:
+                        idx += 1
+            continue
+        if "=" in tok and not tok.startswith("-"):
+            key_part = tok.split("=", 1)[0]
+            if (
+                key_part
+                and (key_part[0].isalpha() or key_part[0] == "_")
+                and key_part.replace("_", "").isalnum()
+            ):
+                idx += 1
+                continue
+        break
+
+    if idx >= n_tok:
+        return None
+    cmd_name = tokens[idx]
+    if cmd_name != "git" and Path(cmd_name).name != "git":
+        return None
+    idx += 1
+
+    git_cwd = base_cwd
+    while idx < n_tok:
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "-C" and idx + 1 < n_tok:
+            target_dir = Path(tokens[idx + 1])
+            git_cwd = target_dir.resolve() if target_dir.is_absolute() else (git_cwd / target_dir).resolve()
+            idx += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            target_dir = Path(tok[2:])
+            git_cwd = target_dir.resolve() if target_dir.is_absolute() else (git_cwd / target_dir).resolve()
+            idx += 1
+            continue
+        if tok in _GIT_GLOBAL_VALUE_OPTS and idx + 1 < n_tok:
+            if tok == "--work-tree":
+                wt_dir = Path(tokens[idx + 1])
+                git_cwd = wt_dir.resolve() if wt_dir.is_absolute() else (git_cwd / wt_dir).resolve()
+            idx += 2
+            continue
+        if tok.startswith("--work-tree="):
+            wt_dir = Path(tok.split("=", 1)[1])
+            git_cwd = wt_dir.resolve() if wt_dir.is_absolute() else (git_cwd / wt_dir).resolve()
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+
+    if idx >= n_tok:
+        return None
+    return tokens[idx], list(tokens[idx + 1 :]), git_cwd
+
+
+def _parse_merge_args(sub_args: Sequence[str]) -> tuple[list[str], bool]:
+    branches: list[str] = []
+    has_no_commit = False
+    after_ddash = False
+    idx = 0
+    n_args = len(sub_args)
+    while idx < n_args:
+        tok = sub_args[idx]
+        if after_ddash:
+            branches.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            after_ddash = True
+            idx += 1
+            continue
+        if tok in _GIT_MERGE_ABORT_FLAGS:
+            return [], False
+        if tok == "--no-commit":
+            has_no_commit = True
+            idx += 1
+            continue
+        if tok in _GIT_MERGE_VALUE_OPTS and idx + 1 < n_args:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        branches.append(tok)
+        idx += 1
+    return branches, has_no_commit
+
+
+def _segment_restores_live_ledger(
+    subcmd: str,
+    sub_args: Sequence[str],
+    git_cwd: Path,
+    repo_root: Path,
+    live_ledger_rel: str,
+) -> bool:
+    if subcmd not in ("checkout", "restore"):
+        return False
+    live_resolved = (repo_root / live_ledger_rel).resolve()
+    candidate_paths: list[str] = []
+    if "--" in sub_args:
+        dd_idx = sub_args.index("--")
+        candidate_paths.extend(sub_args[dd_idx + 1 :])
+    elif subcmd == "restore":
+        idx = 0
+        while idx < len(sub_args):
+            tok = sub_args[idx]
+            if tok in ("-s", "--source", "--conflict") and idx + 1 < len(sub_args):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            candidate_paths.append(tok)
+            idx += 1
+    else:
+        pos_args = [tok for tok in sub_args if not tok.startswith("-")]
+        if len(pos_args) >= 2:
+            candidate_paths.extend(pos_args[1:])
+
+    for raw_path in candidate_paths:
+        norm = raw_path.replace("\\", "/").lstrip("./")
+        if norm == live_ledger_rel:
+            return True
+        path_obj = Path(raw_path)
+        resolved = path_obj.resolve() if path_obj.is_absolute() else (git_cwd / path_obj).resolve()
+        if resolved == live_resolved:
+            return True
+    return False
+
+
+def _evaluate_shell_pre_merge(
+    payload: Mapping[str, Any],
+    args: Mapping[str, Any],
+    harness: str,
+) -> dict[str, Any]:
+    raw_cmd = _extract_shell_command(args)
+    if raw_cmd is None or "git" not in raw_cmd or "merge" not in raw_cmd:
+        return _allow_response(harness)
+
+    segments = _parse_shell_segments(raw_cmd)
+    if not segments:
+        return _allow_response(harness)
+
+    current_cwd = _resolve_initial_cwd(payload)
+    parsed_git: list[tuple[int, str, list[str], Path]] = []
+    for seg_idx, tokens in enumerate(segments):
+        cd_target = _extract_cd_target(tokens)
+        if cd_target is not None:
+            cd_path = Path(cd_target)
+            current_cwd = cd_path.resolve() if cd_path.is_absolute() else (current_cwd / cd_path).resolve()
+            continue
+        git_info = _parse_git_segment(tokens, current_cwd)
+        if git_info is not None:
+            subcmd, sub_args, git_cwd = git_info
+            parsed_git.append((seg_idx, subcmd, sub_args, git_cwd))
+
+    for pos, (_seg_idx, subcmd, sub_args, git_cwd) in enumerate(parsed_git):
+        if subcmd != "merge":
+            continue
+        branches, has_no_commit = _parse_merge_args(sub_args)
+        if not branches:
+            continue
+        try:
+            root = resolve_repo_root(git_cwd)
+            cfg = load_config(root)
+        except (LedgerError, OSError, ValueError):
+            continue
+        if not cfg.enforce_pre_merge_anchor_check:
+            continue
+
+        if has_no_commit:
+            has_recovery_restore = any(
+                _segment_restores_live_ledger(
+                    next_subcmd,
+                    next_args,
+                    next_cwd,
+                    root,
+                    cfg.live_ledger,
+                )
+                for _next_seg, next_subcmd, next_args, next_cwd in parsed_git[pos + 1 :]
+            )
+            if has_recovery_restore:
+                continue
+
+        for branch in branches:
+            hazard = check_merge_anchor_safety(root, cfg, branch)
+            if hazard is None:
+                continue
+            reason = (
+                f"Merging branch '{hazard.branch}' into HEAD ({hazard.head_sha[:12]}) risks "
+                f"resurrecting archived records in '{hazard.live_ledger}' under merge=union because "
+                f"merge-base {hazard.merge_base[:12]} lacks the first retained anchor. "
+                f"Use safe manual merge recovery: {hazard.safe_merge_recipe}"
+            )
+            if harness == "claude-code":
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": (
+                            f"git-ledger-rotate [ledger.pre_merge_anchor_missing]: {reason}"
+                        ),
+                    }
+                }
+            return {
+                "decision": "deny",
+                "rule_id": "ledger.pre_merge_anchor_missing",
+                "reason": reason,
+            }
+
+    return _allow_response(harness)
+
+
 def decide_hook(
     payload: Mapping[str, Any],
     *,
@@ -216,6 +529,10 @@ def decide_hook(
     """Evaluate a PreToolUse hook payload and return the harness-specific decision JSON."""
     harness = detect_harness(payload)
     tool_name, args = _extract_tool_and_args(payload, harness)
+
+    shell_tools = CLAUDE_CODE_SHELL_TOOLS if harness == "claude-code" else ANTIGRAVITY_SHELL_TOOLS
+    if tool_name in shell_tools:
+        return _evaluate_shell_pre_merge(payload, args, harness)
 
     watched_tools = (
         CLAUDE_CODE_MUTATION_TOOLS if harness == "claude-code" else ANTIGRAVITY_MUTATION_TOOLS

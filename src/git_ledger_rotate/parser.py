@@ -392,6 +392,31 @@ def parse_ledger(text: str, cfg: LedgerConfig) -> ParsedLedger:
     )
 
 
+def parse_shard_records(shard_text: str, cfg: LedgerConfig) -> tuple[DatedRecord, ...]:
+    """Parse dated records from a frozen shard, skipping the 5-line header when marker is unset."""
+    if cfg.records_start_marker:
+        return parse_ledger(shard_text, cfg).records
+    if shard_text.startswith("# Frozen Ledger Shard: "):
+        raw_lines = shard_text.splitlines(keepends=True)
+        if (
+            len(raw_lines) >= 5
+            and raw_lines[2].startswith("Archived unchanged from ")
+            and raw_lines[3].startswith("Immutable once sealed in ")
+            and not raw_lines[4].strip()
+        ):
+            body_records = parse_ledger("".join(raw_lines[5:]), cfg).records
+            return tuple(
+                DatedRecord(
+                    rec.start_line + 5,
+                    rec.end_line + 5,
+                    rec.iso_date,
+                    rec.raw_lines,
+                )
+                for rec in body_records
+            )
+    return parse_ledger(shard_text, cfg).records
+
+
 def _normalize_sentinel_line(raw_line: str) -> str:
     if raw_line.endswith("\n") or raw_line.endswith("\r"):
         return raw_line

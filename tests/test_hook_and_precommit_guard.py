@@ -223,6 +223,20 @@ class HookAndPrecommitGuardTests(unittest.TestCase):
             self.assertIn("line_cap_exceeded", cap_proc.stderr)
             self.assertIn("git-ledger-rotate --plan", cap_proc.stderr)
 
+            # Guard script --verify alias works cleanly.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-02 - Live Record\n- Body 2.\n\n",
+                encoding="utf-8",
+            )
+            verify_proc = subprocess.run(
+                [sys.executable, str(GUARD_SCRIPT), "--verify", "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(verify_proc.returncode, 0, verify_proc.stderr)
+
             # Guard script stdin also denies editing frozen shard end-to-end.
             deny_proc = subprocess.run(
                 [sys.executable, str(GUARD_SCRIPT)],
@@ -242,6 +256,142 @@ class HookAndPrecommitGuardTests(unittest.TestCase):
             )
             self.assertEqual(deny_proc.returncode, 0)
             self.assertEqual(json.loads(deny_proc.stdout)["decision"], "deny")
+
+    def test_pre_merge_anchor_guard_antigravity_and_claude_code(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-premerge-") as tmp_dir:
+            root = Path(tmp_dir)
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.name", "Ledger Test")
+            _git(root, "config", "user.email", "ledger-test@example.invalid")
+
+            agents_dir = root / ".agents"
+            agents_dir.mkdir()
+            cfg_file = agents_dir / "ledger-rotate.json"
+            cfg_file.write_text(
+                json.dumps({"max_live_lines": 200, "enforce_pre_merge_anchor_check": False}),
+                encoding="utf-8",
+            )
+
+            cfg = LedgerConfig(max_live_lines=200)
+            live = root / cfg.live_ledger
+            live.parent.mkdir(parents=True)
+            live.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Day 1\n- Body 1.\n\n"
+                "### 2026-01-02 - Day 2\n- Body 2.\n\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", cfg.live_ledger)
+            _git(root, "commit", "-m", "Base ledger")
+
+            # Fork an unsafe branch before rotation.
+            _git(root, "checkout", "-b", "feat/unsafe-old")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-03 - Side Entry\n- Side.\n\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", cfg.live_ledger)
+            _git(root, "commit", "-m", "Side commit")
+
+            _git(root, "checkout", "main")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-03 - Main Entry\n- Main.\n\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", cfg.live_ledger)
+            _git(root, "commit", "-m", "Main commit")
+
+            # Rotate past Day 2 so first retained anchor (Day 3 Main) is absent from feat/unsafe-old base.
+            rotate_ledger(root, cfg, through="2026-01-02", today="2026-01-10")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "Rotate through Day 2")
+
+            # Fork a safe branch AFTER rotation (shares Day 3 Main anchor in merge-base).
+            _git(root, "checkout", "-b", "feat/safe-new")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-04 - Safe Side\n- Safe.\n\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", cfg.live_ledger)
+            _git(root, "commit", "-m", "Safe side commit")
+            _git(root, "checkout", "main")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-04 - Safe Main\n- Main.\n\n",
+                encoding="utf-8",
+            )
+            _git(root, "add", cfg.live_ledger)
+            _git(root, "commit", "-m", "Safe main commit")
+
+            ag_unsafe = {
+                "hookEventName": "PreToolUse",
+                "cwd": str(root),
+                "toolCall": {
+                    "name": "run_command",
+                    "arguments": {"CommandLine": "git merge feat/unsafe-old"},
+                },
+            }
+            cc_unsafe = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(root),
+                "tool_name": "Bash",
+                "tool_input": {"command": "git merge feat/unsafe-old"},
+            }
+
+            # Default enforce_pre_merge_anchor_check=False allows both harnesses.
+            self.assertEqual(decide_hook(ag_unsafe), {"decision": "allow"})
+            self.assertEqual(decide_hook(cc_unsafe), {})
+
+            # Enable opt-in pre-merge anchor guard.
+            cfg_file.write_text(
+                json.dumps({"max_live_lines": 200, "enforce_pre_merge_anchor_check": True}),
+                encoding="utf-8",
+            )
+
+            ag_deny = decide_hook(ag_unsafe)
+            self.assertEqual(ag_deny["decision"], "deny")
+            self.assertEqual(ag_deny["rule_id"], "ledger.pre_merge_anchor_missing")
+            self.assertIn("git merge --no-commit feat/unsafe-old", ag_deny["reason"])
+            self.assertIn(f"-- {cfg.live_ledger}", ag_deny["reason"])
+            self.assertIn("git diff", ag_deny["reason"])
+
+            cc_deny = decide_hook(cc_unsafe)
+            cc_out = cc_deny["hookSpecificOutput"]
+            self.assertEqual(cc_out["permissionDecision"], "deny")
+            self.assertIn("ledger.pre_merge_anchor_missing", cc_out["permissionDecisionReason"])
+            self.assertIn("git checkout", cc_out["permissionDecisionReason"])
+
+            # Safe branch with shared anchor is allowed.
+            self.assertEqual(
+                decide_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "cwd": str(root),
+                        "toolCall": {
+                            "name": "run_command",
+                            "arguments": {"CommandLine": "git merge feat/safe-new"},
+                        },
+                    }
+                ),
+                {"decision": "allow"},
+            )
+
+            # Non-merge commands and merge abort flags are allowed.
+            for safe_cmd in (
+                "git merge --abort",
+                'git commit -m "git merge feat/unsafe-old"',
+                "git merge-base HEAD feat/unsafe-old",
+                f"git merge --no-commit feat/unsafe-old && git checkout HEAD -- {cfg.live_ledger}",
+                f"git merge --no-commit feat/unsafe-old && git restore --source HEAD -- {cfg.live_ledger}",
+            ):
+                res = decide_hook(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(root),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": safe_cmd},
+                    }
+                )
+                self.assertEqual(res, {}, f"Expected allow for: {safe_cmd}")
 
 
 if __name__ == "__main__":

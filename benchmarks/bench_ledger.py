@@ -23,6 +23,7 @@ from git_ledger_rotate.config import (  # noqa: E402
     serialize_frozen_manifest,
 )
 from git_ledger_rotate.parser import parse_ledger  # noqa: E402
+from git_ledger_rotate.search import search_ledgers  # noqa: E402
 from git_ledger_rotate.verify import verify_repository  # noqa: E402
 
 
@@ -120,7 +121,17 @@ def _seed_benchmark_repo(root: Path, *, num_lines: int, num_shards: int) -> tupl
     manifest_path = root / cfg.frozen_manifest
     manifest_path.write_text(serialize_frozen_manifest(entries), encoding="utf-8")
 
-    live_text = _build_synthetic_ledger(num_lines)
+    pointer_block = "".join(
+        f"- Frozen shard: {entry.path} ({entry.first_date}.. {entry.last_date}, "
+        f"sha256={entry.sha256[:12]}...)\n"
+        for entry in entries
+    )
+    base_live = _build_synthetic_ledger(num_lines)
+    marker_token = f"{cfg.records_start_marker}\n"
+    if marker_token in base_live:
+        live_text = base_live.replace(marker_token, pointer_block + marker_token, 1)
+    else:
+        live_text = pointer_block + base_live
     (root / cfg.live_ledger).write_text(live_text, encoding="utf-8")
     return cfg, live_text, first_shard_rel
 
@@ -183,6 +194,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             ("parse_ledger (10k lines)", lambda: parse_ledger(live_text, cfg)),
             ("plan_rotation (10k lines)", lambda: plan_rotation(root, cfg, today="2026-06-01")),
             ("verify_repository (10k lines + 24 shards)", lambda: verify_repository(root, cfg)),
+            (
+                "search_ledgers (10k lines + 24 shards)",
+                lambda: search_ledgers(root, cfg, pattern="ADR-0100"),
+            ),
             ("decide_hook (PreToolUse shard deny)", lambda: decide_hook(hook_payload)),
         ]
 

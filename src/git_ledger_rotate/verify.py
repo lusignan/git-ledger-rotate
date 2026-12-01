@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from git_ledger_rotate.config import (
@@ -15,9 +15,13 @@ from git_ledger_rotate.config import (
     load_config,
     parse_frozen_manifest,
 )
-from git_ledger_rotate.parser import _sparse_candidate_lines
+from git_ledger_rotate.parser import (
+    _sparse_candidate_lines,
+    parse_ledger,
+    parse_shard_records,
+)
 
-_POINTER_BULLET_RE = re.compile(r"^\s*-\s+Frozen shard:\s+(\S+)\s+\(")
+_POINTER_BULLET_RE = re.compile(r"^\s*-\s+Frozen shard:\s+`?([^\s`(]+)`?(?:\s+\(|$)")
 
 
 @dataclass(frozen=True)
@@ -142,11 +146,32 @@ def _scan_live_ledger(
                 if stripped in sentinel_set:
                     found_sentinels.add(stripped)
         if has_pointer and "Frozen shard:" in line:
-            match = _POINTER_BULLET_RE.match(line)
+            match = _POINTER_BULLET_RE.match(line.rstrip())
             if match is not None:
                 referenced_shards.append(match.group(1).replace("\\", "/"))
 
     return len(raw_lines), found_sentinels, referenced_shards
+
+
+def _check_span_overlap(
+    span_start: str,
+    span_end: str,
+    prior_spans: list[tuple[str, str, str]],
+) -> str | None:
+    for prev_path, prev_start, prev_end in prior_spans:
+        if span_start <= prev_end and prev_start <= span_end:
+            return (
+                f"Shard date range [{span_start}..{span_end}] overlaps prior sealed shard "
+                f"'{prev_path}' [{prev_start}..{prev_end}]."
+            )
+    if prior_spans:
+        last_path, _last_start, last_end = prior_spans[-1]
+        if span_start <= last_end:
+            return (
+                f"Shard start date {span_start} is not strictly after prior sealed shard "
+                f"'{last_path}' end date {last_end}."
+            )
+    return None
 
 
 def verify_repository(
@@ -191,8 +216,21 @@ def verify_repository(
                     listed_paths.add(entry.path)
                     listed_sha_by_path[entry.path] = entry.sha256
 
-    # 2. Recompute SHA-256 for every listed frozen shard.
+    # 2. Recompute SHA-256, validate date ranges/chronology, and index sealed headers.
+    sealed_headers: dict[str, tuple[str, int]] = {}
+    prior_spans: list[tuple[str, str, str]] = []
+    seen_step2: set[str] = set()
+    esc_prefix = re.escape(effective_cfg.archive_prefix)
+    range_name_re = re.compile(
+        rf"^{esc_prefix}_(\d{{4}}-\d{{2}}-\d{{2}})_to_(\d{{4}}-\d{{2}}-\d{{2}})\.md$"
+    )
+    month_name_re = re.compile(rf"^{esc_prefix}_(\d{{4}}-\d{{2}})\.md$")
+
     for entry in manifest_entries:
+        is_duplicate = entry.path in seen_step2
+        if not is_duplicate:
+            seen_step2.add(entry.path)
+
         shard_file = root / entry.path
         if not shard_file.is_file():
             issues.append(
@@ -202,8 +240,34 @@ def verify_repository(
                     message=f"Sealed shard listed in {effective_cfg.frozen_manifest} is missing on disk.",
                 )
             )
+            if entry.first_date > entry.last_date:
+                issues.append(
+                    VerifyIssue(
+                        code="shard_date_mismatch",
+                        path=entry.path,
+                        message=(
+                            f"Manifest first_date {entry.first_date} exceeds "
+                            f"last_date {entry.last_date}."
+                        ),
+                    )
+                )
+            if not is_duplicate:
+                span_start = min(entry.first_date, entry.last_date)
+                span_end = max(entry.first_date, entry.last_date)
+                overlap_msg = _check_span_overlap(span_start, span_end, prior_spans)
+                if overlap_msg is not None:
+                    issues.append(
+                        VerifyIssue(
+                            code="overlapping_shard_dates",
+                            path=entry.path,
+                            message=overlap_msg,
+                        )
+                    )
+                prior_spans.append((entry.path, span_start, span_end))
             continue
-        actual_sha = hashlib.sha256(shard_file.read_bytes()).hexdigest()
+
+        shard_bytes = shard_file.read_bytes()
+        actual_sha = hashlib.sha256(shard_bytes).hexdigest()
         if actual_sha != entry.sha256:
             issues.append(
                 VerifyIssue(
@@ -215,6 +279,84 @@ def verify_repository(
                     ),
                 )
             )
+
+        shard_text = shard_bytes.decode("utf-8", errors="replace")
+        shard_records = parse_shard_records(shard_text, effective_cfg)
+        for rec in shard_records:
+            hdr = rec.raw_lines[0].rstrip("\r\n")
+            if hdr not in sealed_headers:
+                sealed_headers[hdr] = (entry.path, rec.start_line)
+
+        shard_name = PurePosixPath(entry.path).name
+        m_range = range_name_re.match(shard_name)
+        m_month = month_name_re.match(shard_name)
+
+        if not shard_records:
+            issues.append(
+                VerifyIssue(
+                    code="shard_date_mismatch",
+                    path=entry.path,
+                    message=(
+                        f"Sealed shard contains zero parseable dated records "
+                        f"(manifest declares [{entry.first_date}..{entry.last_date}])."
+                    ),
+                )
+            )
+            eff_start = min(entry.first_date, entry.last_date)
+            eff_end = max(entry.first_date, entry.last_date)
+        else:
+            actual_min = min(r.iso_date for r in shard_records)
+            actual_max = max(r.iso_date for r in shard_records)
+            eff_start, eff_end = actual_min, actual_max
+            mismatch_reasons: list[str] = []
+            if entry.first_date != actual_min or entry.last_date != actual_max:
+                mismatch_reasons.append(
+                    f"manifest [{entry.first_date}..{entry.last_date}] != "
+                    f"actual [{actual_min}..{actual_max}]"
+                )
+            if m_range is not None:
+                if m_range.group(1) != actual_min or m_range.group(2) != actual_max:
+                    mismatch_reasons.append(
+                        f"filename range [{m_range.group(1)}..{m_range.group(2)}] != "
+                        f"actual [{actual_min}..{actual_max}]"
+                    )
+            elif m_month is not None:
+                if actual_min[:7] != m_month.group(1) or actual_max[:7] != m_month.group(1):
+                    mismatch_reasons.append(
+                        f"filename month {m_month.group(1)} does not match "
+                        f"actual [{actual_min}..{actual_max}]"
+                    )
+            else:
+                mismatch_reasons.append(
+                    f"filename '{shard_name}' does not match expected archive_prefix "
+                    f"'{effective_cfg.archive_prefix}' naming convention"
+                )
+            if mismatch_reasons:
+                issues.append(
+                    VerifyIssue(
+                        code="shard_date_mismatch",
+                        path=entry.path,
+                        message="; ".join(mismatch_reasons) + ".",
+                    )
+                )
+
+        if not is_duplicate:
+            overlap_msg = _check_span_overlap(eff_start, eff_end, prior_spans)
+            if (
+                overlap_msg is None
+                and entry.first_date <= entry.last_date
+                and (entry.first_date, entry.last_date) != (eff_start, eff_end)
+            ):
+                overlap_msg = _check_span_overlap(entry.first_date, entry.last_date, prior_spans)
+            if overlap_msg is not None:
+                issues.append(
+                    VerifyIssue(
+                        code="overlapping_shard_dates",
+                        path=entry.path,
+                        message=overlap_msg,
+                    )
+                )
+            prior_spans.append((entry.path, eff_start, eff_end))
 
     # 3. Detect unlisted shards on disk under archive_dir.
     shard_name_re = re.compile(
@@ -314,19 +456,69 @@ def verify_repository(
         sentinel_set = frozenset(effective_cfg.preserved_sentinels)
         live_lines, found_sentinels, referenced_shards = _scan_live_ledger(live_text, sentinel_set)
 
-        for ref_path in referenced_shards:
-            if ref_path not in listed_paths and ref_path not in unlisted_reported:
-                unlisted_reported.add(ref_path)
-                issues.append(
-                    VerifyIssue(
-                        code="unlisted_shard",
-                        path=ref_path,
-                        message=(
-                            f"Shard referenced in {effective_cfg.live_ledger} is not sealed in "
-                            f"{effective_cfg.frozen_manifest}."
-                        ),
+        if effective_cfg.enforce_shard_pointers:
+            referenced_set = set(referenced_shards)
+            missing_ptr_reported: set[str] = set()
+            for entry in manifest_entries:
+                if entry.path not in referenced_set and entry.path not in missing_ptr_reported:
+                    missing_ptr_reported.add(entry.path)
+                    issues.append(
+                        VerifyIssue(
+                            code="missing_shard_pointer",
+                            path=entry.path,
+                            message=(
+                                f"Sealed shard {entry.path} is missing a '- Frozen shard:' pointer "
+                                f"bullet in {effective_cfg.live_ledger}."
+                            ),
+                        )
                     )
-                )
+            orphan_ptr_reported: set[str] = set()
+            for ref_path in referenced_shards:
+                if ref_path not in listed_paths and ref_path not in orphan_ptr_reported:
+                    orphan_ptr_reported.add(ref_path)
+                    issues.append(
+                        VerifyIssue(
+                            code="orphan_shard_pointer",
+                            path=ref_path,
+                            message=(
+                                f"Pointer bullet in {effective_cfg.live_ledger} references shard "
+                                f"{ref_path} which is not sealed in {effective_cfg.frozen_manifest}."
+                            ),
+                        )
+                    )
+        else:
+            for ref_path in referenced_shards:
+                if ref_path not in listed_paths and ref_path not in unlisted_reported:
+                    unlisted_reported.add(ref_path)
+                    issues.append(
+                        VerifyIssue(
+                            code="unlisted_shard",
+                            path=ref_path,
+                            message=(
+                                f"Shard referenced in {effective_cfg.live_ledger} is not sealed in "
+                                f"{effective_cfg.frozen_manifest}."
+                            ),
+                        )
+                    )
+
+        if sealed_headers:
+            live_parsed = parse_ledger(live_text, effective_cfg)
+            for live_rec in live_parsed.records:
+                hdr = live_rec.raw_lines[0].rstrip("\r\n")
+                origin = sealed_headers.get(hdr)
+                if origin is not None:
+                    origin_shard, origin_line = origin
+                    hdr_sha = hashlib.sha256(hdr.encode("utf-8")).hexdigest()[:12]
+                    issues.append(
+                        VerifyIssue(
+                            code="resurrected_sealed_record",
+                            path=effective_cfg.live_ledger,
+                            message=(
+                                f"Line {live_rec.start_line} resurrects sealed record header {hdr!r} "
+                                f"(sha256={hdr_sha}) already archived in {origin_shard}:{origin_line}."
+                            ),
+                        )
+                    )
 
         for sentinel in effective_cfg.preserved_sentinels:
             if sentinel and sentinel not in found_sentinels:

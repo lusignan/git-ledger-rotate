@@ -547,6 +547,14 @@ def rotate_ledger(
     first_day = min(rec.iso_date for rec in moved_records)
     last_day = max(rec.iso_date for rec in moved_records)
 
+    if valid_month is not None and (first_day[:7] != valid_month or last_day[:7] != valid_month):
+        raise LedgerError(
+            f"Contiguous head records for --month {valid_month} span [{first_day} .. {last_day}], "
+            f"which crosses month boundary {valid_month}. Use --through YYYY-MM-DD instead.",
+            exit_code=2,
+            rule_id="ledger.month_boundary_mismatch",
+        )
+
     if valid_month is not None:
         shard_name = f"{effective_cfg.archive_prefix}_{valid_month}.md"
     else:
@@ -574,6 +582,22 @@ def rotate_ledger(
             exit_code=2,
             rule_id="ledger.shard_exists",
         )
+
+    for prev in existing_entries:
+        if first_day <= prev.last_date and prev.first_date <= last_day:
+            raise LedgerError(
+                f"Proposed shard range [{first_day} .. {last_day}] overlaps already-sealed shard "
+                f"'{prev.path}' [{prev.first_date} .. {prev.last_date}].",
+                exit_code=2,
+                rule_id="ledger.overlapping_shard_dates",
+            )
+        if first_day <= prev.last_date:
+            raise LedgerError(
+                f"Proposed shard start date {first_day} is not strictly after already-sealed shard "
+                f"'{prev.path}' last_date {prev.last_date}.",
+                exit_code=2,
+                rule_id="ledger.overlapping_shard_dates",
+            )
 
     split_result = split_for_rotation(parsed, split_idx, effective_cfg)
 

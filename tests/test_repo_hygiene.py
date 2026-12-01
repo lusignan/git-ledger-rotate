@@ -35,9 +35,11 @@ EXPECTED_FILES: frozenset[str] = frozenset(
         "src/git_ledger_rotate/config.py",
         "src/git_ledger_rotate/git_safety.py",
         "src/git_ledger_rotate/parser.py",
+        "src/git_ledger_rotate/search.py",
         "src/git_ledger_rotate/verify.py",
         "tests/__init__.py",
         "tests/test_hook_and_precommit_guard.py",
+        "tests/test_integrity_and_search.py",
         "tests/test_parser_and_archiver.py",
         "tests/test_repo_hygiene.py",
         "tests/test_union_merge_git_safety.py",
@@ -95,9 +97,9 @@ def _iter_repo_files() -> list[Path]:
 
 
 class RepoHygieneTests(unittest.TestCase):
-    def test_exact_30_files_present_and_zero_extra_files(self) -> None:
+    def test_exact_32_files_present_and_zero_extra_files(self) -> None:
         actual = {p.relative_to(REPO_ROOT).as_posix() for p in _iter_repo_files()}
-        self.assertEqual(len(EXPECTED_FILES), 30)
+        self.assertEqual(len(EXPECTED_FILES), 32)
         self.assertEqual(actual, EXPECTED_FILES)
 
     def test_zero_forbidden_domain_tokens_machine_paths_or_em_dashes(self) -> None:
@@ -146,6 +148,8 @@ class RepoHygieneTests(unittest.TestCase):
                 "records_start_marker",
                 "preserved_sentinels",
                 "record_date_patterns",
+                "enforce_shard_pointers",
+                "enforce_pre_merge_anchor_check",
             },
         )
 

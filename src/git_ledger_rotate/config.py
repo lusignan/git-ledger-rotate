@@ -21,6 +21,8 @@ DEFAULT_RECORD_DATE_PATTERNS: tuple[str, ...] = (
     r"^(20\d{2}-\d{2}-\d{2})\s+\d{2}:\d{2}\b",
     r"^[A-Z][A-Za-z0-9 ,'-]{0,90}\(.*?\b(20\d{2}-\d{2}-\d{2})\b",
 )
+DEFAULT_ENFORCE_SHARD_POINTERS = False
+DEFAULT_ENFORCE_PRE_MERGE_ANCHOR_CHECK = False
 
 ENV_CONFIG_VAR = "GIT_LEDGER_ROTATE_CONFIG"
 
@@ -37,6 +39,8 @@ _KNOWN_CONFIG_KEYS = frozenset(
         "records_start_marker",
         "preserved_sentinels",
         "record_date_patterns",
+        "enforce_shard_pointers",
+        "enforce_pre_merge_anchor_check",
         "$schema",
     }
 )
@@ -109,6 +113,8 @@ class LedgerConfig:
     records_start_marker: str = DEFAULT_RECORDS_START_MARKER
     preserved_sentinels: tuple[str, ...] = DEFAULT_PRESERVED_SENTINELS
     record_date_patterns: tuple[str, ...] = DEFAULT_RECORD_DATE_PATTERNS
+    enforce_shard_pointers: bool = DEFAULT_ENFORCE_SHARD_POINTERS
+    enforce_pre_merge_anchor_check: bool = DEFAULT_ENFORCE_PRE_MERGE_ANCHOR_CHECK
     config_source: str = "defaults"
     compiled_patterns: tuple[re.Pattern[str], ...] = field(init=False, repr=False, compare=False)
     combined_pattern: re.Pattern[str] = field(init=False, repr=False, compare=False)
@@ -147,6 +153,22 @@ class LedgerConfig:
         if not isinstance(self.records_start_marker, str):
             raise LedgerError(
                 "Config field 'records_start_marker' must be a string.",
+                exit_code=2,
+                rule_id="ledger.invalid_config",
+            )
+
+        if type(self.enforce_shard_pointers) is not bool:
+            raise LedgerError(
+                "Config field 'enforce_shard_pointers' must be a boolean, "
+                f"got: {self.enforce_shard_pointers!r}",
+                exit_code=2,
+                rule_id="ledger.invalid_config",
+            )
+
+        if type(self.enforce_pre_merge_anchor_check) is not bool:
+            raise LedgerError(
+                "Config field 'enforce_pre_merge_anchor_check' must be a boolean, "
+                f"got: {self.enforce_pre_merge_anchor_check!r}",
                 exit_code=2,
                 rule_id="ledger.invalid_config",
             )
@@ -811,6 +833,18 @@ def _build_config_from_mapping(raw: Mapping[str, Any], *, source: str) -> Ledger
             )
         return tuple(val)
 
+    def _bool_val(key: str, default: bool) -> bool:
+        if key not in raw:
+            return default
+        val = raw[key]
+        if type(val) is not bool:
+            raise LedgerError(
+                f"Config field '{key}' in {source} must be a boolean.",
+                exit_code=2,
+                rule_id="ledger.invalid_config",
+            )
+        return val
+
     return LedgerConfig(
         live_ledger=raw.get("live_ledger", DEFAULT_LIVE_LEDGER),
         archive_dir=raw.get("archive_dir", DEFAULT_ARCHIVE_DIR),
@@ -820,6 +854,11 @@ def _build_config_from_mapping(raw: Mapping[str, Any], *, source: str) -> Ledger
         records_start_marker=raw.get("records_start_marker", DEFAULT_RECORDS_START_MARKER),
         preserved_sentinels=_tuple_of_str("preserved_sentinels", DEFAULT_PRESERVED_SENTINELS),
         record_date_patterns=_tuple_of_str("record_date_patterns", DEFAULT_RECORD_DATE_PATTERNS),
+        enforce_shard_pointers=_bool_val("enforce_shard_pointers", DEFAULT_ENFORCE_SHARD_POINTERS),
+        enforce_pre_merge_anchor_check=_bool_val(
+            "enforce_pre_merge_anchor_check",
+            DEFAULT_ENFORCE_PRE_MERGE_ANCHOR_CHECK,
+        ),
         config_source=source,
     )
 

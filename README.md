@@ -53,11 +53,17 @@ Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) 
 | `git-ledger-rotate plan` (alias `--plan`) | Dry-run analysis of finished cutoffs, line counts, and Git branch hazards | `0` ok, `2` config/ledger error |
 | `git-ledger-rotate rotate --through YYYY-MM-DD` | Atomically archive contiguous head records dated `<= YYYY-MM-DD` | `0` ok, `2` safety/precondition refusal |
 | `git-ledger-rotate rotate --month YYYY-MM` | Atomically archive earliest finished calendar month `YYYY-MM` | `0` ok, `2` safety/precondition refusal |
-| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, unlisted shards, sentinels, and `max_live_lines` | `0` ok, `1` verify failure, `2` config error |
+| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds/chronology, resurrection checks, pointer sync, unlisted shards, sentinels, and `max_live_lines` | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate pre-commit` (alias `--pre-commit`) | Run `verify` plus `HEAD` frozen-manifest immutability check | `0` ok, `1` verify failure, `2` config error |
+| `git-ledger-rotate search PATTERN` | Search dated records chronologically across all sealed shards and the live ledger (`--regex`, `-i`/`--ignore-case`, `--since`, `--until`) | `0` ok, `2` invalid pattern/range/manifest or missing shard |
 
 Common flags on all subcommands: `--config PATH`, `--root DIR`, `--json`.
 Rotation flags: `--allow-today`, `--ignore-worktrees`.
+Opt-in config booleans (default `false` for backwards compatibility):
+- `enforce_shard_pointers`: require every sealed shard in `ledger_frozen.toml` to have a `- Frozen shard:` pointer bullet in `live_ledger` (`missing_shard_pointer`) and reject unsealed pointer bullets (`orphan_shard_pointer`).
+- `enforce_pre_merge_anchor_check`: enable `PreToolUse` shell inspection for `git merge` commands (`run_command`, `Bash`) to deny merges lacking the first retained anchor (`ledger.pre_merge_anchor_missing`) with a safe recovery recipe.
+
+Verification issue codes reported by `verify` and `pre-commit`: `invalid_manifest`, `duplicate_shard`, `missing_shard`, `sha256_mismatch`, `shard_date_mismatch`, `overlapping_shard_dates`, `unlisted_shard`, `manifest_tampered`, `missing_live_ledger`, `missing_shard_pointer`, `orphan_shard_pointer`, `resurrected_sealed_record`, `missing_sentinel`, and `line_cap_exceeded`.
 
 ## Configuration Discovery Precedence
 
@@ -78,9 +84,10 @@ exec python3 hooks/ledger_guard.py --pre-commit
 
 ### Antigravity Plugin (`plugin.json` / `hooks.json`)
 
-The repository ships a ready-to-use Antigravity plugin bundle (`plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/append-only-ledger/SKILL.md`). `hooks/ledger_guard.py` auto-detects Antigravity `PreToolUse` payloads:
+The repository ships a ready-to-use Antigravity plugin bundle (`plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/append-only-ledger/SKILL.md`). `hooks/ledger_guard.py` supports `--pre-commit`, `--verify`, and auto-detects Antigravity `PreToolUse` payloads:
 - Denies mutations to any shard listed in `ledger_frozen.toml` (`rule_id = "ledger.frozen_shard_immutable"`)
 - Emits a non-blocking advisory warning when `live_ledger` exceeds `max_live_lines` (`rule_id = "ledger.live_line_cap_advisory"`)
+- When `enforce_pre_merge_anchor_check` is `true`, inspects shell commands (`run_command`, `Bash`) for `git merge` invocations whose target branch lacks the retained anchor and denies with a safe recovery recipe (`rule_id = "ledger.pre_merge_anchor_missing"`)
 - Fails open on malformed JSON or configuration errors
 
 ### Claude Code `PreToolUse` Settings
@@ -92,7 +99,7 @@ Add to `.claude/settings.json`:
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",

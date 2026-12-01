@@ -5,7 +5,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from git_ledger_rotate.config import LedgerError
+from git_ledger_rotate.config import LedgerConfig, LedgerError, parse_frozen_manifest
+from git_ledger_rotate.parser import parse_ledger
+
+
+@dataclass(frozen=True)
+class MergeAnchorHazard:
+    """Hazard when merging a branch whose merge-base lacks the live ledger's first retained anchor."""
+
+    branch: str
+    head_sha: str
+    branch_sha: str
+    merge_base: str
+    live_ledger: str
+    first_retained_anchor: str | None
+    safe_merge_recipe: str
 
 
 @dataclass(frozen=True)
@@ -276,4 +290,86 @@ def enforce_worktree_safety(report: BranchSafetyReport, *, ignore_worktrees: boo
         "\n".join(lines),
         exit_code=2,
         rule_id="ledger.worktree_union_hazard",
+    )
+
+
+def check_merge_anchor_safety(
+    root: Path,
+    cfg: LedgerConfig,
+    branch: str,
+) -> MergeAnchorHazard | None:
+    """Return a MergeAnchorHazard if merging branch risks merge=union resurrection of archived rows."""
+    if not _has_enclosing_git_dir(root):
+        return None
+
+    head_proc = _run_git(root, ["rev-parse", "--verify", "HEAD"])
+    if head_proc is None or head_proc.returncode != 0:
+        return None
+    head_sha = head_proc.stdout.strip()
+
+    branch_proc = _run_git(root, ["rev-parse", "--verify", f"{branch}^{{commit}}"])
+    if branch_proc is None or branch_proc.returncode != 0:
+        return None
+    branch_sha = branch_proc.stdout.strip()
+
+    mb_proc = _run_git(root, ["merge-base", "HEAD", branch_sha])
+    if mb_proc is None or mb_proc.returncode != 0:
+        return None
+    merge_base = mb_proc.stdout.strip()
+
+    if merge_base in (head_sha, branch_sha):
+        return None
+
+    live_path = root / cfg.live_ledger
+    if not live_path.is_file():
+        return None
+    try:
+        live_text = live_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    parsed_live = parse_ledger(live_text, cfg)
+    anchor: str | None = (
+        parsed_live.records[0].raw_lines[0].rstrip("\r\n") if parsed_live.records else None
+    )
+
+    has_sealed_shards = False
+    manifest_path = root / cfg.frozen_manifest
+    if manifest_path.is_file():
+        try:
+            entries = parse_frozen_manifest(manifest_path.read_text(encoding="utf-8"))
+            has_sealed_shards = len(entries) > 0
+        except (LedgerError, OSError, UnicodeDecodeError):
+            has_sealed_shards = False
+
+    ledger_posix = cfg.live_ledger.replace("\\", "/")
+    show_proc = _run_git(root, ["show", f"{merge_base}:{ledger_posix}"])
+    if show_proc is not None and show_proc.returncode == 0:
+        base_text = show_proc.stdout
+        base_lines: frozenset[str] = frozenset(ln.rstrip("\r\n") for ln in base_text.splitlines())
+        base_has_records = len(parse_ledger(base_text, cfg).records) > 0
+    else:
+        base_lines = frozenset()
+        base_has_records = False
+
+    if not has_sealed_shards and not base_has_records:
+        return None
+
+    if anchor is not None and anchor in base_lines:
+        return None
+
+    recipe = (
+        f"git merge --no-commit {branch} && "
+        f"git checkout {head_sha[:12]} -- {cfg.live_ledger}  "
+        f"# then re-append net-new entries from "
+        f"git diff {merge_base[:12]}..{branch} -- {cfg.live_ledger}"
+    )
+    return MergeAnchorHazard(
+        branch=branch,
+        head_sha=head_sha,
+        branch_sha=branch_sha,
+        merge_base=merge_base,
+        live_ledger=cfg.live_ledger,
+        first_retained_anchor=anchor,
+        safe_merge_recipe=recipe,
     )
