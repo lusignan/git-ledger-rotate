@@ -100,7 +100,8 @@ class IntegrityAndSearchTests(unittest.TestCase):
                 _git(repo, "commit", "-m", "Unsafe rotation")
 
                 # Before merge, quoting a sealed header inside a fenced code block is NOT a resurrection.
-                orig_after_rot = live_path.read_text(encoding="utf-8")
+                orig_after_rot_bytes = live_path.read_bytes()
+                orig_after_rot = orig_after_rot_bytes.decode("utf-8")
                 live_path.write_text(
                     orig_after_rot
                     + "### 2026-01-04 - Reference Note\n"
@@ -111,7 +112,8 @@ class IntegrityAndSearchTests(unittest.TestCase):
                 )
                 clean_rep = verify_repository(repo, cfg, check_git_head_immutability=True)
                 self.assertTrue(clean_rep.ok, clean_rep.format_text())
-                live_path.write_text(orig_after_rot, encoding="utf-8")
+                live_path.write_bytes(orig_after_rot_bytes)
+                _git(repo, "checkout", "--", cfg.live_ledger)
 
                 # Real git merge under merge=union resurrects Day 1 & Day 2; verify + pre-commit block it.
                 _git(repo, "merge", "--no-edit", "feat/side")
