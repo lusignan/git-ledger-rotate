@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from git_ledger_rotate.config import LedgerConfig, LedgerError
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATE_SEARCH_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _ISO_MONTH_EXACT_RE = re.compile(r"^\d{4}-\d{2}$")
+_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,})([^\r\n]*)", re.MULTILINE)
 
 
 class DatedRecord(NamedTuple):
@@ -415,6 +417,314 @@ def parse_shard_records(shard_text: str, cfg: LedgerConfig) -> tuple[DatedRecord
                 for rec in body_records
             )
     return parse_ledger(shard_text, cfg).records
+
+
+def _is_lf_or_crlf_only(text: str) -> bool:
+    """Return True iff text uses strictly LF or CRLF line breaks (no bare CR or exotic Unicode breaks)."""
+    if not text:
+        return True
+    if "\r" in text and text.count("\r") != text.count("\r\n"):
+        return False
+    if text.isascii():
+        return (
+            "\x0b" not in text
+            and "\x0c" not in text
+            and "\x1c" not in text
+            and "\x1d" not in text
+            and "\x1e" not in text
+        )
+    nl_count = text.count("\n")
+    expected = nl_count if text.endswith("\n") else nl_count + 1
+    return len(text.splitlines()) == expected
+
+
+def _rewrite_single_line_ws(pattern: str) -> str | None:
+    """Replace top-level \\s with [^\\S\\r\\n] if safe for re.MULTILINE, else return None."""
+    if not pattern.startswith("^"):
+        return None
+    if "(?" in pattern or "\\n" in pattern or "\\r" in pattern or "\n" in pattern or "\r" in pattern:
+        return None
+    out: list[str] = []
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if nxt == "s":
+                if in_class:
+                    return None
+                out.append(r"[^\S\r\n]")
+            else:
+                out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+        elif ch == "]" and in_class:
+            in_class = False
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=32)
+def _compile_multiline_record_pattern(patterns: tuple[str, ...]) -> re.Pattern[str] | None:
+    rewritten: list[str] = []
+    for pat in patterns:
+        safe = _rewrite_single_line_ws(pat)
+        if safe is None:
+            return None
+        rewritten.append(f"(?:{safe})")
+    if not rewritten:
+        return None
+    try:
+        return re.compile("|".join(rewritten), re.MULTILINE)
+    except re.error:
+        return None
+
+
+def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
+    """Return sorted non-overlapping (start_offset, end_offset) byte ranges of fenced blocks."""
+    ranges: list[tuple[int, int]] = []
+    fence_len = 0
+    open_start = 0
+    for match in _FENCE_LINE_RE.finditer(text):
+        tick_count = len(match.group(1))
+        if fence_len == 0:
+            fence_len = tick_count
+            open_start = match.start()
+        elif tick_count >= fence_len and not match.group(2).strip():
+            ranges.append((open_start, match.end()))
+            fence_len = 0
+    if fence_len > 0:
+        ranges.append((open_start, len(text)))
+    return ranges
+
+
+def _find_first_marker_after_offset(
+    text: str,
+    marker: str,
+    fenced_ranges: list[tuple[int, int]],
+) -> int:
+    """Return byte offset immediately after the first non-fenced marker line, or 0 if absent."""
+    pos = text.find(marker, 0)
+    f_idx = 0
+    n_fences = len(fenced_ranges)
+    text_len = len(text)
+    while pos != -1:
+        line_start = text.rfind("\n", 0, pos) + 1
+        line_end = text.find("\n", pos)
+        if line_end == -1:
+            line_end = text_len
+        while f_idx < n_fences and fenced_ranges[f_idx][1] < line_start:
+            f_idx += 1
+        in_fence = f_idx < n_fences and fenced_ranges[f_idx][0] <= line_start
+        if not in_fence and text[line_start:line_end].strip() == marker:
+            return line_end + 1 if line_end < text_len else text_len
+        pos = text.find(marker, line_end + 1) if line_end < text_len else -1
+    return 0
+
+
+def scan_shard_headers(
+    shard_text: str,
+    cfg: LedgerConfig,
+    valid_date_cache: dict[str, bool] | None = None,
+) -> list[tuple[int, str, str]]:
+    """Fast-path scan returning (start_line_1based, iso_date, header_stripped) for a frozen shard."""
+    if not cfg.records_start_marker and shard_text.startswith("# Frozen Ledger Shard: "):
+        return [
+            (rec.start_line, rec.iso_date, rec.raw_lines[0].rstrip("\r\n"))
+            for rec in parse_shard_records(shard_text, cfg)
+        ]
+    if any(
+        "\\r" in pat or "\\n" in pat or "\r" in pat or "\n" in pat
+        for pat in cfg.record_date_patterns
+    ):
+        return [
+            (rec.start_line, rec.iso_date, rec.raw_lines[0].rstrip("\r\n"))
+            for rec in parse_shard_records(shard_text, cfg)
+        ]
+
+    if not _is_lf_or_crlf_only(shard_text):
+        return [
+            (rec.start_line, rec.iso_date, rec.raw_lines[0].rstrip("\r\n"))
+            for rec in parse_shard_records(shard_text, cfg)
+        ]
+
+    marker = cfg.records_start_marker
+    compiled_patterns = cfg.compiled_patterns
+    has_fences = "```" in shard_text
+    has_cr = "\r" in shard_text
+    need_rstrip = any("$" in pat for pat in cfg.record_date_patterns)
+    ml_pattern = (
+        None
+        if (has_cr and need_rstrip)
+        else _compile_multiline_record_pattern(cfg.record_date_patterns)
+    )
+    cache = valid_date_cache if valid_date_cache is not None else {}
+    fromisoformat = datetime.date.fromisoformat
+
+    if ml_pattern is not None:
+        fenced_ranges = _compute_fenced_ranges(shard_text) if has_fences else []
+        start_pos = (
+            _find_first_marker_after_offset(shard_text, marker, fenced_ranges) if marker else 0
+        )
+        headers: list[tuple[int, str, str]] = []
+        count_nl = shard_text.count
+        find_nl = shard_text.find
+        text_len = len(shard_text)
+        prev_pos = 0
+        cur_line = 0
+        f_idx = 0
+        n_fences = len(fenced_ranges)
+
+        for match in ml_pattern.finditer(shard_text, start_pos):
+            m_start = match.start()
+            while f_idx < n_fences and fenced_ranges[f_idx][1] < m_start:
+                f_idx += 1
+            if f_idx < n_fences and fenced_ranges[f_idx][0] <= m_start:
+                continue
+
+            candidate: str | None = None
+            last_idx = match.lastindex
+            if last_idx is not None:
+                grp_val = match.group(last_idx)
+                if (
+                    grp_val is not None
+                    and len(grp_val) == 10
+                    and grp_val[4] == "-"
+                    and grp_val[7] == "-"
+                ):
+                    candidate = grp_val
+            if candidate is None:
+                for grp in match.groups():
+                    if grp is not None and _ISO_DATE_EXACT_RE.match(grp):
+                        candidate = grp
+                        break
+            if candidate is None:
+                fallback = _ISO_DATE_SEARCH_RE.search(match.group(0))
+                if fallback is not None:
+                    candidate = fallback.group(1)
+
+            line_end = find_nl("\n", match.end())
+            if line_end == -1:
+                line_end = text_len
+            line = shard_text[m_start:line_end]
+            if has_cr and line.endswith("\r"):
+                line = line[:-1]
+
+            iso_date: str | None = None
+            if candidate is not None:
+                is_valid = cache.get(candidate)
+                if is_valid is None:
+                    try:
+                        fromisoformat(candidate)
+                        is_valid = True
+                    except ValueError:
+                        is_valid = False
+                    cache[candidate] = is_valid
+                if is_valid:
+                    iso_date = candidate
+            if iso_date is None:
+                iso_date = _match_record_date(line, compiled_patterns, cache)
+            if iso_date is not None:
+                cur_line += count_nl("\n", prev_pos, m_start)
+                prev_pos = m_start
+                headers.append((cur_line + 1, iso_date, line))
+
+        return headers
+
+    raw_lines = shard_text.splitlines()
+    all_anchored = all(pat.startswith("^") for pat in cfg.record_date_patterns)
+    combined_fn = cfg.combined_pattern.match if all_anchored else cfg.combined_pattern.search
+    fastpath_20 = all("20\\d{2}-\\d{2}-\\d{2}" in pat for pat in cfg.record_date_patterns)
+
+    if fastpath_20:
+        needles: list[str] = []
+        if has_fences:
+            needles.append("```")
+        if marker:
+            needles.append(marker)
+        scan_indices: Sequence[int] = _sparse_candidate_lines(
+            shard_text,
+            tuple(needles),
+            include_iso_20_dates=True,
+        )
+    else:
+        scan_indices = range(len(raw_lines))
+
+    fence_len = 0
+    marker_seen = False
+    headers = []
+
+    for idx in scan_indices:
+        line = raw_lines[idx]
+        if has_fences and "```" in line:
+            stripped_leading = line.lstrip(" ")
+            if len(line) - len(stripped_leading) <= 3 and stripped_leading.startswith("```"):
+                tick_count = len(stripped_leading) - len(stripped_leading.lstrip("`"))
+                if fence_len == 0:
+                    fence_len = tick_count
+                    continue
+                if tick_count >= fence_len and not stripped_leading[tick_count:].strip():
+                    fence_len = 0
+                    continue
+        if fence_len > 0:
+            continue
+
+        if marker and not marker_seen and line and line.strip() == marker:
+            marker_seen = True
+            headers.clear()
+            continue
+
+        if fastpath_20 and "20" not in line:
+            continue
+
+        match = combined_fn(line)
+        if match is None:
+            continue
+
+        candidate = None
+        last_idx = match.lastindex
+        if last_idx is not None:
+            grp_val = match.group(last_idx)
+            if (
+                grp_val is not None
+                and len(grp_val) == 10
+                and grp_val[4] == "-"
+                and grp_val[7] == "-"
+            ):
+                candidate = grp_val
+        if candidate is None:
+            for grp in match.groups():
+                if grp is not None and _ISO_DATE_EXACT_RE.match(grp):
+                    candidate = grp
+                    break
+        if candidate is None:
+            fallback = _ISO_DATE_SEARCH_RE.search(match.group(0))
+            if fallback is not None:
+                candidate = fallback.group(1)
+
+        iso_date = None
+        if candidate is not None:
+            is_valid = cache.get(candidate)
+            if is_valid is None:
+                try:
+                    fromisoformat(candidate)
+                    is_valid = True
+                except ValueError:
+                    is_valid = False
+                cache[candidate] = is_valid
+            if is_valid:
+                iso_date = candidate
+        if iso_date is None:
+            iso_date = _match_record_date(line, compiled_patterns, cache)
+        if iso_date is not None:
+            headers.append((idx + 1, iso_date, line))
+
+    return headers
 
 
 def _normalize_sentinel_line(raw_line: str) -> str:

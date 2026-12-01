@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,8 +16,10 @@ from git_ledger_rotate.config import (
 )
 from git_ledger_rotate.parser import (
     DatedRecord,
+    _is_lf_or_crlf_only,
     parse_ledger,
     parse_shard_records,
+    scan_shard_headers,
     validate_iso_date,
 )
 
@@ -83,6 +86,81 @@ def _scan_records(
     until: str | None,
     out_matches: list[SearchMatch],
 ) -> None:
+    if compiled_re is not None:
+        search_fn = compiled_re.search
+        for rec in records:
+            if since is not None and rec.iso_date < since:
+                continue
+            if until is not None and rec.iso_date > until:
+                continue
+            for offset, raw_line in enumerate(rec.raw_lines):
+                line_body = raw_line.rstrip("\r\n")
+                if search_fn(line_body) is not None:
+                    out_matches.append(
+                        SearchMatch(
+                            file=file_rel,
+                            line_number=rec.start_line + offset,
+                            record_date=rec.iso_date,
+                            match_line=line_body,
+                        )
+                    )
+        return
+
+    newline_safe = "\r" not in pattern and "\n" not in pattern
+    if needle_lower is not None:
+        if newline_safe:
+            for rec in records:
+                if since is not None and rec.iso_date < since:
+                    continue
+                if until is not None and rec.iso_date > until:
+                    continue
+                for offset, raw_line in enumerate(rec.raw_lines):
+                    if needle_lower in raw_line.lower():
+                        out_matches.append(
+                            SearchMatch(
+                                file=file_rel,
+                                line_number=rec.start_line + offset,
+                                record_date=rec.iso_date,
+                                match_line=raw_line.rstrip("\r\n"),
+                            )
+                        )
+            return
+        for rec in records:
+            if since is not None and rec.iso_date < since:
+                continue
+            if until is not None and rec.iso_date > until:
+                continue
+            for offset, raw_line in enumerate(rec.raw_lines):
+                line_body = raw_line.rstrip("\r\n")
+                if needle_lower in line_body.lower():
+                    out_matches.append(
+                        SearchMatch(
+                            file=file_rel,
+                            line_number=rec.start_line + offset,
+                            record_date=rec.iso_date,
+                            match_line=line_body,
+                        )
+                    )
+        return
+
+    if newline_safe:
+        for rec in records:
+            if since is not None and rec.iso_date < since:
+                continue
+            if until is not None and rec.iso_date > until:
+                continue
+            for offset, raw_line in enumerate(rec.raw_lines):
+                if pattern in raw_line:
+                    out_matches.append(
+                        SearchMatch(
+                            file=file_rel,
+                            line_number=rec.start_line + offset,
+                            record_date=rec.iso_date,
+                            match_line=raw_line.rstrip("\r\n"),
+                        )
+                    )
+        return
+
     for rec in records:
         if since is not None and rec.iso_date < since:
             continue
@@ -90,13 +168,7 @@ def _scan_records(
             continue
         for offset, raw_line in enumerate(rec.raw_lines):
             line_body = raw_line.rstrip("\r\n")
-            if compiled_re is not None:
-                matched = compiled_re.search(line_body) is not None
-            elif needle_lower is not None:
-                matched = needle_lower in line_body.lower()
-            else:
-                matched = pattern in line_body
-            if matched:
+            if pattern in line_body:
                 out_matches.append(
                     SearchMatch(
                         file=file_rel,
@@ -105,6 +177,96 @@ def _scan_records(
                         match_line=line_body,
                     )
                 )
+
+
+def _scan_literal_fast(
+    file_rel: str,
+    text: str,
+    cfg: LedgerConfig,
+    *,
+    is_shard: bool,
+    pattern: str,
+    needle_lower: str | None,
+    since: str | None,
+    until: str | None,
+    valid_date_cache: dict[str, bool],
+    out_matches: list[SearchMatch],
+) -> bool:
+    """Fast-path literal search using C-speed str.find + header-only prefix scan.
+
+    Returns True if handled, False to fall back to full record parsing.
+    """
+    if "\r" in pattern or "\n" in pattern:
+        return False
+    if is_shard and not cfg.records_start_marker and text.startswith("# Frozen Ledger Shard: "):
+        return False
+    if not _is_lf_or_crlf_only(text):
+        return False
+
+    if needle_lower is not None:
+        if not text.isascii():
+            return False
+        haystack = text.lower()
+        needle = needle_lower
+    else:
+        haystack = text
+        needle = pattern
+
+    pos = haystack.find(needle, 0)
+    if pos == -1:
+        return True
+
+    text_len = len(text)
+    find_fn = haystack.find
+    rfind_nl = text.rfind
+    find_nl = text.find
+    count_nl = text.count
+    has_cr = "\r" in text
+    hit_lines: list[tuple[int, str]] = []
+    prev_pos = 0
+    cur_line = 0
+    last_line_end = 0
+
+    while pos != -1:
+        line_start = rfind_nl("\n", 0, pos) + 1
+        line_end = find_nl("\n", pos)
+        if line_end == -1:
+            line_end = text_len
+        cur_line += count_nl("\n", prev_pos, line_start)
+        prev_pos = line_start
+        line_body = text[line_start:line_end]
+        if has_cr and line_body.endswith("\r"):
+            line_body = line_body[:-1]
+        hit_lines.append((cur_line + 1, line_body))
+        last_line_end = line_end
+        if line_end >= text_len:
+            break
+        pos = find_fn(needle, line_end + 1)
+
+    headers = scan_shard_headers(text[:last_line_end], cfg, valid_date_cache)
+    if not headers:
+        return True
+
+    header_lines = [ln for ln, _iso_date, _hdr in headers]
+    bisect_right = bisect.bisect_right
+    for line_no, line_body in hit_lines:
+        rec_idx = bisect_right(header_lines, line_no) - 1
+        if rec_idx < 0:
+            continue
+        rec_date = headers[rec_idx][1]
+        if since is not None and rec_date < since:
+            continue
+        if until is not None and rec_date > until:
+            continue
+        out_matches.append(
+            SearchMatch(
+                file=file_rel,
+                line_number=line_no,
+                record_date=rec_date,
+                match_line=line_body,
+            )
+        )
+    return True
 
 
 def search_ledgers(
@@ -218,9 +380,23 @@ def search_ledgers(
     searched_files: list[str] = [entry.path for entry, _text in shard_payloads]
     searched_files.append(effective_cfg.live_ledger)
     matches: list[SearchMatch] = []
+    valid_date_cache: dict[str, bool] = {}
 
     for entry, shard_text in shard_payloads:
         if not regex:
+            if _scan_literal_fast(
+                entry.path,
+                shard_text,
+                effective_cfg,
+                is_shard=True,
+                pattern=pattern,
+                needle_lower=needle_lower,
+                since=valid_since,
+                until=valid_until,
+                valid_date_cache=valid_date_cache,
+                out_matches=matches,
+            ):
+                continue
             if needle_lower is not None:
                 if needle_lower not in shard_text.lower():
                     continue
@@ -238,24 +414,39 @@ def search_ledgers(
             out_matches=matches,
         )
 
-    should_scan_live = True
+    handled_live = False
     if not regex:
-        if needle_lower is not None:
-            should_scan_live = needle_lower in live_text.lower()
-        else:
-            should_scan_live = pattern in live_text
-    if should_scan_live:
-        live_records = parse_ledger(live_text, effective_cfg).records
-        _scan_records(
+        handled_live = _scan_literal_fast(
             effective_cfg.live_ledger,
-            live_records,
+            live_text,
+            effective_cfg,
+            is_shard=False,
             pattern=pattern,
-            compiled_re=compiled_re,
             needle_lower=needle_lower,
             since=valid_since,
             until=valid_until,
+            valid_date_cache=valid_date_cache,
             out_matches=matches,
         )
+    if not handled_live:
+        should_scan_live = True
+        if not regex:
+            if needle_lower is not None:
+                should_scan_live = needle_lower in live_text.lower()
+            else:
+                should_scan_live = pattern in live_text
+        if should_scan_live:
+            live_records = parse_ledger(live_text, effective_cfg).records
+            _scan_records(
+                effective_cfg.live_ledger,
+                live_records,
+                pattern=pattern,
+                compiled_re=compiled_re,
+                needle_lower=needle_lower,
+                since=valid_since,
+                until=valid_until,
+                out_matches=matches,
+            )
 
     return SearchReport(
         pattern=pattern,

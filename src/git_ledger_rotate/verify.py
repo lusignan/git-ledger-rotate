@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,7 +19,7 @@ from git_ledger_rotate.config import (
 from git_ledger_rotate.parser import (
     _sparse_candidate_lines,
     parse_ledger,
-    parse_shard_records,
+    scan_shard_headers,
 )
 
 _POINTER_BULLET_RE = re.compile(r"^\s*-\s+Frozen shard:\s+`?([^\s`(]+)`?(?:\s+\(|$)")
@@ -94,8 +95,9 @@ def _read_git_head_file(root: Path, rel_posix: str) -> str | None:
 def _scan_live_ledger(
     live_text: str,
     sentinel_set: frozenset[str],
-) -> tuple[int, set[str], list[str]]:
-    """Single-pass non-fenced scanner for line count, preserved sentinels, and shard pointer bullets."""
+    sealed_headers: Mapping[str, tuple[str, int]],
+) -> tuple[int, set[str], list[str], bool]:
+    """Single-pass non-fenced scanner for line count, sentinels, pointers, and resurrection prefilter."""
     raw_lines = live_text.splitlines()
     found_sentinels: set[str] = set()
     referenced_shards: list[str] = []
@@ -108,6 +110,9 @@ def _scan_live_ledger(
     use_sparse = (
         len(raw_lines) == expected_lf_lines
         and ("\r" not in live_text or live_text.count("\r") == live_text.count("\r\n"))
+    )
+    has_resurrection_candidate = bool(sealed_headers) and (
+        not use_sparse or not sealed_headers.keys().isdisjoint(raw_lines)
     )
     if use_sparse:
         needles: list[str] = []
@@ -150,7 +155,7 @@ def _scan_live_ledger(
             if match is not None:
                 referenced_shards.append(match.group(1).replace("\\", "/"))
 
-    return len(raw_lines), found_sentinels, referenced_shards
+    return len(raw_lines), found_sentinels, referenced_shards, has_resurrection_candidate
 
 
 def _check_span_overlap(
@@ -218,6 +223,7 @@ def verify_repository(
 
     # 2. Recompute SHA-256, validate date ranges/chronology, and index sealed headers.
     sealed_headers: dict[str, tuple[str, int]] = {}
+    valid_date_cache: dict[str, bool] = {}
     prior_spans: list[tuple[str, str, str]] = []
     seen_step2: set[str] = set()
     esc_prefix = re.escape(effective_cfg.archive_prefix)
@@ -281,17 +287,16 @@ def verify_repository(
             )
 
         shard_text = shard_bytes.decode("utf-8", errors="replace")
-        shard_records = parse_shard_records(shard_text, effective_cfg)
-        for rec in shard_records:
-            hdr = rec.raw_lines[0].rstrip("\r\n")
+        shard_headers = scan_shard_headers(shard_text, effective_cfg, valid_date_cache)
+        for start_line, _iso_date, hdr in shard_headers:
             if hdr not in sealed_headers:
-                sealed_headers[hdr] = (entry.path, rec.start_line)
+                sealed_headers[hdr] = (entry.path, start_line)
 
         shard_name = PurePosixPath(entry.path).name
         m_range = range_name_re.match(shard_name)
         m_month = month_name_re.match(shard_name)
 
-        if not shard_records:
+        if not shard_headers:
             issues.append(
                 VerifyIssue(
                     code="shard_date_mismatch",
@@ -305,8 +310,9 @@ def verify_repository(
             eff_start = min(entry.first_date, entry.last_date)
             eff_end = max(entry.first_date, entry.last_date)
         else:
-            actual_min = min(r.iso_date for r in shard_records)
-            actual_max = max(r.iso_date for r in shard_records)
+            shard_dates = [iso_date for _ln, iso_date, _hdr in shard_headers]
+            actual_min = min(shard_dates)
+            actual_max = max(shard_dates)
             eff_start, eff_end = actual_min, actual_max
             mismatch_reasons: list[str] = []
             if entry.first_date != actual_min or entry.last_date != actual_max:
@@ -454,7 +460,12 @@ def verify_repository(
     else:
         live_text = live_path.read_text(encoding="utf-8")
         sentinel_set = frozenset(effective_cfg.preserved_sentinels)
-        live_lines, found_sentinels, referenced_shards = _scan_live_ledger(live_text, sentinel_set)
+        (
+            live_lines,
+            found_sentinels,
+            referenced_shards,
+            has_resurrection_candidate,
+        ) = _scan_live_ledger(live_text, sentinel_set, sealed_headers)
 
         if effective_cfg.enforce_shard_pointers:
             referenced_set = set(referenced_shards)
@@ -501,7 +512,7 @@ def verify_repository(
                         )
                     )
 
-        if sealed_headers:
+        if has_resurrection_candidate:
             live_parsed = parse_ledger(live_text, effective_cfg)
             for live_rec in live_parsed.records:
                 hdr = live_rec.raw_lines[0].rstrip("\r\n")
