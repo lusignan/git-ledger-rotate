@@ -682,14 +682,14 @@ def scan_shard_headers(
         if fastpath_20 and "20" not in line:
             continue
 
-        match = combined_fn(line)
-        if match is None:
+        line_match: re.Match[str] | None = combined_fn(line)
+        if line_match is None:
             continue
 
         candidate = None
-        last_idx = match.lastindex
+        last_idx = line_match.lastindex
         if last_idx is not None:
-            grp_val = match.group(last_idx)
+            grp_val = line_match.group(last_idx)
             if (
                 grp_val is not None
                 and len(grp_val) == 10
@@ -698,12 +698,12 @@ def scan_shard_headers(
             ):
                 candidate = grp_val
         if candidate is None:
-            for grp in match.groups():
+            for grp in line_match.groups():
                 if grp is not None and _ISO_DATE_EXACT_RE.match(grp):
                     candidate = grp
                     break
         if candidate is None:
-            fallback = _ISO_DATE_SEARCH_RE.search(match.group(0))
+            fallback = _ISO_DATE_SEARCH_RE.search(line_match.group(0))
             if fallback is not None:
                 candidate = fallback.group(1)
 
