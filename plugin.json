@@ -1,12 +1,18 @@
 {
   "name": "git-ledger-rotate",
+  "displayName": "Git Ledger Rotate",
   "version": "0.1.0",
-  "description": "Lossless, union-merge-safe archival rotation and SHA-256 immutability guards for append-only Markdown ledgers in Git.",
+  "description": "Lossless, union-merge-safe archival rotation and SHA-256 immutability guards for append-only Markdown ledgers in Git (0 LLM tokens, pure Python stdlib).",
   "author": {
-    "name": "Zac de Lusignan"
+    "name": "Zac de Lusignan",
+    "url": "https://github.com/lusignan"
   },
-  "license": "MIT",
-  "hooks": "./hooks.json",
-  "skills": "./skills",
-  "rules": "./rules"
+  "repository": "https://github.com/lusignan/git-ledger-rotate",
+  "homepage": "https://github.com/lusignan/git-ledger-rotate",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run git-ledger-rotate --plan to inspect finished cutoffs and worktree union-merge hazards",
+    "Rotate old ledger entries under the Retained Anchor Invariant without resurrecting records on merge",
+    "Verify sealed frozen shards and pre-commit SHA-256 manifest immutability with git-ledger-rotate verify"
+  ]
 }

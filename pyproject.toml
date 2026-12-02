@@ -24,7 +24,9 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Version Control :: Git",
+  "Typing :: Typed",
 ]
 dependencies = []
 
@@ -38,6 +40,9 @@ git-ledger-rotate = "git_ledger_rotate.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+git_ledger_rotate = ["py.typed"]
 
 [tool.mypy]
 python_version = "3.9"

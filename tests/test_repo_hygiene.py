@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -35,6 +37,7 @@ EXPECTED_FILES: frozenset[str] = frozenset(
         "src/git_ledger_rotate/config.py",
         "src/git_ledger_rotate/git_safety.py",
         "src/git_ledger_rotate/parser.py",
+        "src/git_ledger_rotate/py.typed",
         "src/git_ledger_rotate/search.py",
         "src/git_ledger_rotate/verify.py",
         "tests/__init__.py",
@@ -97,9 +100,9 @@ def _iter_repo_files() -> list[Path]:
 
 
 class RepoHygieneTests(unittest.TestCase):
-    def test_exact_32_files_present_and_zero_extra_files(self) -> None:
+    def test_exact_33_files_present_and_zero_extra_files(self) -> None:
         actual = {p.relative_to(REPO_ROOT).as_posix() for p in _iter_repo_files()}
-        self.assertEqual(len(EXPECTED_FILES), 32)
+        self.assertEqual(len(EXPECTED_FILES), 33)
         self.assertEqual(actual, EXPECTED_FILES)
 
     def test_zero_forbidden_domain_tokens_machine_paths_or_em_dashes(self) -> None:
@@ -127,12 +130,34 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertTrue(root_el.tag.endswith("svg"), f"Root element must be <svg> in {svg_rel}")
 
     def test_manifests_pyproject_and_frontmatter(self) -> None:
+        allowed_plugin_keys = {
+            "name",
+            "displayName",
+            "version",
+            "description",
+            "author",
+            "repository",
+            "homepage",
+            "logo",
+            "suggestedPrompts",
+            "disabled",
+        }
         plugin_data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(set(plugin_data.keys()).issubset(allowed_plugin_keys))
         self.assertEqual(plugin_data["name"], "git-ledger-rotate")
+        self.assertEqual(plugin_data["displayName"], "Git Ledger Rotate")
         self.assertEqual(plugin_data["version"], "0.1.0")
+        self.assertEqual(plugin_data["author"]["name"], "Zac de Lusignan")
+        self.assertEqual(len(plugin_data["suggestedPrompts"]), 3)
+        self.assertTrue((REPO_ROOT / plugin_data["logo"]).is_file())
 
         hooks_data = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
-        self.assertIn("PreToolUse", hooks_data["hooks"])
+        self.assertEqual(list(hooks_data.keys()), ["git-ledger-rotate"])
+        self.assertIn("PreToolUse", hooks_data["git-ledger-rotate"])
+        self.assertEqual(
+            hooks_data["git-ledger-rotate"]["PreToolUse"][0]["hooks"][0]["command"],
+            "python3 ./hooks/ledger_guard.py",
+        )
 
         example_data = json.loads(
             (REPO_ROOT / "examples/ledger-rotate.example.json").read_text(encoding="utf-8")
@@ -175,10 +200,18 @@ class RepoHygieneTests(unittest.TestCase):
             if not rel.endswith(".py"):
                 continue
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertTrue(
-                text.startswith("from __future__ import annotations\n"),
-                f"{rel} must begin with 'from __future__ import annotations'",
-            )
+            if rel == "hooks/ledger_guard.py":
+                self.assertTrue(
+                    text.startswith("#!/usr/bin/env python3\nfrom __future__ import annotations\n"),
+                    f"{rel} must begin with shebang and 'from __future__ import annotations'",
+                )
+                if sys.platform != "win32":
+                    self.assertTrue(os.access(REPO_ROOT / rel, os.X_OK), f"{rel} must be executable")
+            else:
+                self.assertTrue(
+                    text.startswith("from __future__ import annotations\n"),
+                    f"{rel} must begin with 'from __future__ import annotations'",
+                )
             self.assertNotIn(dt_utc, text, f"Python 3.11+ {dt_utc} forbidden in {rel}")
             self.assertNotIn(zip_strict, text, f"Python 3.10+ zip {zip_strict} forbidden in {rel}")
             if not rel.startswith("tests/"):
