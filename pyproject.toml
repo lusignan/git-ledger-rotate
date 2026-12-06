@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "git-ledger-rotate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lossless, union-merge-safe archival rotation and SHA-256 immutability verification for append-only Markdown ledgers in Git."
 readme = "README.md"
 license = { text = "MIT" }

@@ -37,7 +37,7 @@ from git_ledger_rotate.parser import (
 from git_ledger_rotate.search import SearchMatch, SearchReport, search_ledgers
 from git_ledger_rotate.verify import VerifyIssue, VerifyReport, verify_repository
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BranchHazard",

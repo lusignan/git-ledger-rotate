@@ -4,11 +4,11 @@
 
 # Git Ledger Rotate
 
-**Lossless, Git `merge=union`-safe archival rotation and SHA-256 immutability guards for append-only Markdown ledgers in Google Antigravity, Claude Code, and `pre-commit` (`0` LLM tokens, pure Python 3.9+ stdlib).**
+**Lossless, Git `merge=union`-safe archival rotation and SHA-256 immutability guards for append-only Markdown ledgers in Google Antigravity, Claude Code, Gemini CLI, and `pre-commit` (`0` LLM tokens, pure Python 3.9+ stdlib).**
 
 <p align="left">
   <a href="https://github.com/lusignan/git-ledger-rotate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/git-ledger-rotate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/harnesses-Antigravity%20%7C%20Claude%20Code-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Antigravity | Claude Code"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/harnesses-Antigravity%20%7C%20Claude%20Code%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Antigravity | Claude Code | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
@@ -17,7 +17,7 @@
 - **Pure Python 3.9+ stdlib** (`dependencies = []`, zero runtime dependencies, zero unconditional `tomllib` imports)
 - **Union-merge safe**: detects active Git worktrees and dormant unmerged branches whose `<merge-base>` lacks the first retained anchor record before rotating
 - **Lossless and atomic**: byte-for-byte record conservation assertion, CommonMark fenced-code-block immunity, preserved sentinel extraction, and atomic 3-file sibling-temp swap with full rollback
-- **Cryptographically sealed**: deterministic `ledger_frozen.toml` SHA-256 manifest, unlisted-shard detection, HEAD manifest immutability check in `pre-commit`, and dual-harness `PreToolUse` hooks for Antigravity and Claude Code
+- **Cryptographically sealed**: deterministic `ledger_frozen.toml` SHA-256 manifest, unlisted-shard detection, HEAD manifest immutability check in `pre-commit`, and tri-harness `PreToolUse`/`BeforeTool` hooks for Antigravity, Claude Code, and Gemini CLI with `posixpath.normpath` path-traversal protection
 
 ## Why `merge=union` Needs a Retained Anchor
 
@@ -96,13 +96,14 @@ Note on intra-month splits and remainder shards: a repository may rotate an intr
 exec python3 ./hooks/ledger_guard.py --pre-commit
 ```
 
-### Antigravity Plugin (`plugin.json` / `hooks.json`)
+### Antigravity, Claude Code & Gemini CLI Hooks (`plugin.json` / `hooks.json`)
 
-The repository ships a ready-to-use Antigravity plugin bundle (`plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/append-only-ledger/SKILL.md`). `hooks/ledger_guard.py` supports `--pre-commit`, `--verify`, and auto-detects Antigravity `PreToolUse` payloads:
-- Denies mutations to any shard listed in `ledger_frozen.toml` (`rule_id = "ledger.frozen_shard_immutable"`)
+The repository ships a ready-to-use Antigravity plugin bundle (`plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/append-only-ledger/SKILL.md`). `hooks/ledger_guard.py` supports `--pre-commit`, `--verify`, and auto-detects Antigravity (`PreToolUse`), Claude Code (`PreToolUse`), and Gemini CLI (`BeforeTool`/`AfterTool`) payloads:
+- Canonicalizes target paths with `posixpath.normpath` before resolving so dot-segment traversals (`docs/../frozen_shard.md`) cannot bypass immutability checks
+- Denies direct mutations to `ledger_frozen.toml` (`rule_id = "ledger.frozen_manifest_immutable"`) and any sealed shard listed in it (`rule_id = "ledger.frozen_shard_immutable"`)
 - Emits a non-blocking advisory warning when `live_ledger` exceeds `max_live_lines` (`rule_id = "ledger.live_line_cap_advisory"`)
-- When `enforce_pre_merge_anchor_check` is `true`, inspects shell commands (`run_command`, `Bash`) for `git merge` invocations whose target branch lacks the retained anchor and denies with a safe recovery recipe (`rule_id = "ledger.pre_merge_anchor_missing"`)
-- Fails open on malformed JSON or configuration errors
+- When `enforce_pre_merge_anchor_check` is `true`, inspects shell commands (`run_command`, `Bash`, `run_shell_command`) for `git merge` invocations whose target branch lacks the retained anchor and denies with a safe recovery recipe (`rule_id = "ledger.pre_merge_anchor_missing"`)
+- Stays lean on benign non-ledger tool calls (non-mutation tools, non-merge shell commands, and `PostToolUse`/`AfterTool` events exit via a zero-import stdlib fast path) and fails open on malformed JSON or configuration errors (`{}` for Claude Code and Gemini CLI, `{"decision": "allow"}` for Antigravity)
 
 ### Claude Code `PreToolUse` Settings
 
@@ -142,7 +143,7 @@ PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-
 
 | Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
 |---|---|---|
-| [`model-router`](https://github.com/lusignan/model-router) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, Layer-3 POLA, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
 | [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS process-group watchdog, SHA-256 preflight gate, Dual-ETA clock & shell-hang firewall |
 | [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `Stop` / CI | Session numeric-provenance verification, query-first absence guards & 12-check Git-preregistered experiment auditing |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index & detached `git worktree` trial-merge receipts |

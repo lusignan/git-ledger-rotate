@@ -11,7 +11,7 @@ from git_ledger_rotate.config import LedgerError, load_config, resolve_repo_root
 from git_ledger_rotate.search import search_ledgers
 from git_ledger_rotate.verify import verify_repository
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 _SUBCOMMANDS = frozenset({"plan", "rotate", "verify", "pre-commit", "search"})
 

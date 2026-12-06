@@ -7,6 +7,8 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import git_ledger_rotate
+from git_ledger_rotate import cli as ledger_cli
 from git_ledger_rotate.config import parse_toml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +83,9 @@ IGNORED_DIRS: frozenset[str] = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         ".pytest_cache",
+        "build",
+        "dist",
+        ".venv",
     }
 )
 
@@ -91,7 +96,7 @@ def _iter_repo_files() -> list[Path]:
         if not path.is_file():
             continue
         rel_parts = path.relative_to(REPO_ROOT).parts
-        if any(part in IGNORED_DIRS for part in rel_parts):
+        if any(part in IGNORED_DIRS or part.endswith(".egg-info") for part in rel_parts):
             continue
         if path.name == ".DS_Store" or path.suffix in (".pyc", ".pyo"):
             continue
@@ -146,7 +151,7 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertTrue(set(plugin_data.keys()).issubset(allowed_plugin_keys))
         self.assertEqual(plugin_data["name"], "git-ledger-rotate")
         self.assertEqual(plugin_data["displayName"], "Git Ledger Rotate")
-        self.assertEqual(plugin_data["version"], "0.1.0")
+        self.assertEqual(plugin_data["version"], "0.2.0")
         self.assertEqual(plugin_data["author"]["name"], "Zac de Lusignan")
         self.assertEqual(len(plugin_data["suggestedPrompts"]), 3)
         self.assertTrue((REPO_ROOT / plugin_data["logo"]).is_file())
@@ -180,7 +185,9 @@ class RepoHygieneTests(unittest.TestCase):
 
         py_data = parse_toml((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(py_data["project"]["name"], "git-ledger-rotate")
-        self.assertEqual(py_data["project"]["version"], "0.1.0")
+        self.assertEqual(py_data["project"]["version"], "0.2.0")
+        self.assertEqual(git_ledger_rotate.__version__, "0.2.0")
+        self.assertEqual(ledger_cli.__version__, "0.2.0")
         self.assertEqual(py_data["project"]["requires-python"], ">=3.9")
         self.assertEqual(py_data["project"]["dependencies"], [])
 

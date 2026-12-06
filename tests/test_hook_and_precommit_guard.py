@@ -393,6 +393,273 @@ class HookAndPrecommitGuardTests(unittest.TestCase):
                 )
                 self.assertEqual(res, {}, f"Expected allow for: {safe_cmd}")
 
+            # Gemini CLI BeforeTool run_shell_command denies unsafe git merge with Gemini wire schema.
+            gem_unsafe = {
+                "hook_event_name": "BeforeTool",
+                "cwd": str(root),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "git merge feat/unsafe-old"},
+            }
+            self.assertEqual(detect_harness(gem_unsafe), "gemini-cli")
+            gem_deny = decide_hook(gem_unsafe)
+            self.assertEqual(set(gem_deny.keys()), {"decision", "reason"})
+            self.assertEqual(gem_deny["decision"], "deny")
+            self.assertIn("ledger.pre_merge_anchor_missing", gem_deny["reason"])
+
+            gem_safe = {
+                "hook_event_name": "BeforeTool",
+                "cwd": str(root),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "git merge feat/safe-new"},
+            }
+            self.assertEqual(decide_hook(gem_safe), {})
+
+    def test_dot_segment_path_traversal_and_manifest_immutability_denied(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-trav-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg, shard_path = self._seed_rotated_repo(root, max_live_lines=20)
+            shard_rel = shard_path.relative_to(root).as_posix()
+            shard_name = shard_path.name
+
+            # Dot-segment traversal variants targeting frozen shard and frozen manifest.
+            traversal_targets = (
+                f"docs/../{shard_rel}",
+                f"docs/decisions/../decisions/{shard_name}",
+                f"docs/nonexistent/../decisions/{shard_name}",
+                f"docs\\..\\docs\\decisions\\{shard_name}",
+                f"{root}/docs/../{shard_rel}",
+                "docs/../docs/decisions/ledger_frozen.toml",
+                f"{root}/docs/decisions/../decisions/ledger_frozen.toml",
+                cfg.frozen_manifest,
+            )
+            for target in traversal_targets:
+                with self.subTest(harness="antigravity", target=target):
+                    ag_res = decide_hook(
+                        {
+                            "hookEventName": "PreToolUse",
+                            "cwd": str(root),
+                            "toolCall": {
+                                "name": "edit_file",
+                                "arguments": {"Path": target, "Target": "a", "Replacement": "b"},
+                            },
+                        }
+                    )
+                    self.assertEqual(ag_res["decision"], "deny")
+                    self.assertIn(
+                        ag_res["rule_id"],
+                        {"ledger.frozen_shard_immutable", "ledger.frozen_manifest_immutable"},
+                    )
+
+                with self.subTest(harness="claude-code", target=target):
+                    cc_res = decide_hook(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "cwd": str(root),
+                            "tool_name": "Edit",
+                            "tool_input": {"file_path": target, "old_string": "a", "new_string": "b"},
+                        }
+                    )
+                    cc_out = cc_res["hookSpecificOutput"]
+                    self.assertEqual(cc_out["permissionDecision"], "deny")
+
+                with self.subTest(harness="gemini-cli", target=target):
+                    gem_res = decide_hook(
+                        {
+                            "hook_event_name": "BeforeTool",
+                            "cwd": str(root),
+                            "tool_name": "replace",
+                            "tool_input": {"file_path": target, "old_string": "a", "new_string": "b"},
+                        }
+                    )
+                    self.assertEqual(set(gem_res.keys()), {"decision", "reason"})
+                    self.assertEqual(gem_res["decision"], "deny")
+
+            # Also verify root-level frozen shard with "docs/../frozen_shard.md" dot-segment traversal.
+            root_shard = root / "frozen_shard.md"
+            root_shard.write_text("# Frozen\n### 2026-01-01 - Root Shard\n- Body.\n", encoding="utf-8")
+            manifest_path = root / cfg.frozen_manifest
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8")
+                + '\n[[shards]]\npath = "frozen_shard.md"\nfirst_date = "2026-01-01"\n'
+                + 'last_date = "2026-01-01"\nrecords = 1\nlines = 3\n'
+                + 'sha256 = "'
+                + ("a" * 64)
+                + '"\nfrozen_at = "2026-01-10T00:00:00Z"\n',
+                encoding="utf-8",
+            )
+            root_trav_res = decide_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "cwd": str(root),
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": "docs/../frozen_shard.md", "content": "tamper"},
+                }
+            )
+            self.assertEqual(root_trav_res["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn(
+                "ledger.frozen_shard_immutable",
+                root_trav_res["hookSpecificOutput"]["permissionDecisionReason"],
+            )
+
+            # Subdirectory cwd with relative ../ traversal is also denied.
+            sub_dir = root / "docs" / "notes"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            sub_res = decide_hook(
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": str(sub_dir),
+                    "tool_name": "write_file",
+                    "tool_input": {"file_path": f"../decisions/{shard_name}", "content": "tamper"},
+                }
+            )
+            self.assertEqual(sub_res["decision"], "deny")
+            self.assertIn("ledger.frozen_shard_immutable", sub_res["reason"])
+
+    def test_gemini_cli_before_and_after_tool_and_lean_guard_fast_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-gemini-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg, shard_path = self._seed_rotated_repo(root, max_live_lines=10)
+            live_path = root / cfg.live_ledger
+
+            # detect_harness classifies BeforeTool, AfterTool, and BeforeToolSelection as gemini-cli.
+            for ev in ("BeforeTool", "AfterTool", "BeforeToolSelection"):
+                self.assertEqual(
+                    detect_harness({"hook_event_name": ev, "tool_name": "write_file", "tool_input": {}}),
+                    "gemini-cli",
+                )
+
+            # BeforeTool on benign non-ledger file allows with {}.
+            self.assertEqual(
+                decide_hook(
+                    {
+                        "hook_event_name": "BeforeTool",
+                        "cwd": str(root),
+                        "tool_name": "write_file",
+                        "tool_input": {"file_path": str(root / "README.md"), "content": "hello"},
+                    }
+                ),
+                {},
+            )
+
+            # BeforeTool on frozen shard denies with {"decision": "deny", "reason": ...}.
+            gem_shard_deny = decide_hook(
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": str(root),
+                    "tool_name": "write_file",
+                    "tool_input": {"file_path": str(shard_path), "content": "tamper"},
+                }
+            )
+            self.assertEqual(set(gem_shard_deny.keys()), {"decision", "reason"})
+            self.assertEqual(gem_shard_deny["decision"], "deny")
+            self.assertIn("ledger.frozen_shard_immutable", gem_shard_deny["reason"])
+
+            # BeforeTool advisory on oversized live ledger writes stderr warning and returns {}.
+            live_path.write_text(
+                live_path.read_text(encoding="utf-8") + "".join(f"- Line {i}\n" for i in range(15)),
+                encoding="utf-8",
+            )
+            err_gem = io.StringIO()
+            gem_adv = decide_hook(
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": str(root),
+                    "tool_name": "write_file",
+                    "tool_input": {"file_path": str(live_path), "content": "a\n" * 20},
+                },
+                stderr=err_gem,
+            )
+            self.assertEqual(gem_adv, {})
+            self.assertIn("ledger.live_line_cap_advisory", err_gem.getvalue())
+
+            # AfterTool and BeforeToolSelection always return {}.
+            self.assertEqual(
+                decide_hook(
+                    {
+                        "hook_event_name": "AfterTool",
+                        "cwd": str(root),
+                        "tool_name": "write_file",
+                        "tool_input": {"file_path": str(shard_path)},
+                    }
+                ),
+                {},
+            )
+            self.assertEqual(
+                decide_hook({"hook_event_name": "BeforeToolSelection", "cwd": str(root)}),
+                {},
+            )
+
+            # Subprocess ledger_guard.py handles Gemini CLI BeforeTool deny, AfterTool allow,
+            # malformed JSON fail-open ({}), and benign non-ledger fast-path without importing package.
+            gem_proc_deny = subprocess.run(
+                [sys.executable, str(GUARD_SCRIPT)],
+                input=json.dumps(
+                    {
+                        "hook_event_name": "BeforeTool",
+                        "cwd": str(root),
+                        "tool_name": "write_file",
+                        "tool_input": {"file_path": str(shard_path), "content": "tamper"},
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(gem_proc_deny.returncode, 0)
+            gem_out = json.loads(gem_proc_deny.stdout)
+            self.assertEqual(set(gem_out.keys()), {"decision", "reason"})
+            self.assertEqual(gem_out["decision"], "deny")
+
+            gem_proc_bad = subprocess.run(
+                [sys.executable, str(GUARD_SCRIPT)],
+                input='{"hook_event_name": "BeforeTool", broken',
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(gem_proc_bad.returncode, 0)
+            self.assertEqual(json.loads(gem_proc_bad.stdout), {})
+
+            # Verify benign non-ledger calls do not trigger package imports in hooks/ledger_guard.py.
+            probe_payloads = [
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "read_file", "args": {"Path": "README.md"}},
+                },
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "pytest -q"},
+                },
+                {
+                    "hook_event_name": "AfterTool",
+                    "tool_name": "write_file",
+                    "tool_input": {"file_path": "a.md"},
+                },
+            ]
+            probe_code = (
+                "import importlib.util, io, json, sys\n"
+                f"spec = importlib.util.spec_from_file_location('lg_probe', {str(GUARD_SCRIPT)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                f"for payload in json.loads({json.dumps(probe_payloads)!r}):\n"
+                "    sys.stdin = io.StringIO(json.dumps(payload))\n"
+                "    buf = io.StringIO()\n"
+                "    sys.stdout = buf\n"
+                "    rc = mod.main([])\n"
+                "    assert rc == 0\n"
+                "imported = sorted(k for k in sys.modules if k.startswith('git_ledger_rotate'))\n"
+                "sys.__stdout__.write(json.dumps(imported))\n"
+            )
+            probe_proc = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
+            self.assertEqual(json.loads(probe_proc.stdout), [])
+
 
 if __name__ == "__main__":
     unittest.main()

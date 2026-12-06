@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
@@ -33,8 +34,27 @@ CLAUDE_CODE_MUTATION_TOOLS = frozenset(
         "NotebookEdit",
     }
 )
+GEMINI_CLI_MUTATION_TOOLS = frozenset(
+    {
+        "write_file",
+        "replace",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "NotebookEdit",
+    }
+)
 ANTIGRAVITY_SHELL_TOOLS = frozenset({"run_command", "execute_command", "bash", "shell"})
 CLAUDE_CODE_SHELL_TOOLS = frozenset({"Bash"})
+GEMINI_CLI_SHELL_TOOLS = frozenset(
+    {"run_shell_command", "run_command", "execute_command", "Bash", "bash", "shell"}
+)
+_GEMINI_CLI_EVENTS = frozenset({"BeforeTool", "AfterTool", "BeforeToolSelection"})
+_NON_PRETOOL_EVENTS = frozenset({"PostToolUse", "AfterTool", "BeforeToolSelection"})
 
 _SHELL_CMD_KEYS = ("CommandLine", "command", "cmd", "Command")
 _GIT_GLOBAL_VALUE_OPTS = frozenset(
@@ -79,10 +99,23 @@ _CLAUDE_CODE_PATH_KEYS = (
     "Path",
     "filePath",
 )
+_GEMINI_CLI_PATH_KEYS = (
+    "file_path",
+    "path",
+    "Path",
+    "TargetFile",
+    "target_file",
+    "filePath",
+    "AbsolutePath",
+    "notebook_path",
+)
 
 
 def detect_harness(payload: Mapping[str, Any]) -> str:
-    """Detect whether a PreToolUse hook payload originates from Antigravity or Claude Code."""
+    """Detect whether a hook payload originates from Antigravity, Claude Code, or Gemini CLI."""
+    event_name = str(payload.get("hook_event_name") or payload.get("event") or "").strip()
+    if event_name in _GEMINI_CLI_EVENTS:
+        return "gemini-cli"
     if "toolCall" in payload or "hookEventName" in payload:
         return "antigravity"
     if "tool_name" in payload or "hook_event_name" in payload or "tool_input" in payload:
@@ -91,16 +124,70 @@ def detect_harness(payload: Mapping[str, Any]) -> str:
 
 
 def _allow_response(harness: str) -> dict[str, Any]:
-    if harness == "claude-code":
+    if harness in ("claude-code", "gemini-cli"):
         return {}
     return {"decision": "allow"}
+
+
+def _deny_response(harness: str, rule_id: str, reason: str) -> dict[str, Any]:
+    if harness == "claude-code":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": f"git-ledger-rotate [{rule_id}]: {reason}",
+            }
+        }
+    if harness == "gemini-cli":
+        return {
+            "decision": "deny",
+            "reason": f"git-ledger-rotate [{rule_id}]: {reason}",
+        }
+    return {
+        "decision": "deny",
+        "rule_id": rule_id,
+        "reason": reason,
+    }
+
+
+def _advisory_response(harness: str, rule_id: str, advisory: str) -> dict[str, Any]:
+    if harness == "claude-code":
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "permissionDecisionReason": f"git-ledger-rotate [{rule_id}]: {advisory}",
+            }
+        }
+    if harness == "gemini-cli":
+        return {}
+    return {
+        "decision": "allow",
+        "rule_id": rule_id,
+        "warning": advisory,
+    }
+
+
+def _decode_mapping_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, str):
+        try:
+            decoded = json.loads(raw_args)
+            raw_args = decoded if isinstance(decoded, dict) else {}
+        except ValueError:
+            raw_args = {}
+    return dict(raw_args) if isinstance(raw_args, Mapping) else {}
 
 
 def _extract_tool_and_args(payload: Mapping[str, Any], harness: str) -> tuple[str, dict[str, Any]]:
     if harness == "claude-code":
         tool_name = payload.get("tool_name")
-        raw_input = payload.get("tool_input")
-        args = dict(raw_input) if isinstance(raw_input, Mapping) else {}
+        args = _decode_mapping_args(payload.get("tool_input"))
+        return (tool_name if isinstance(tool_name, str) else ""), args
+
+    if harness == "gemini-cli":
+        tool_name = payload.get("tool_name") or payload.get("toolName")
+        raw_input = payload.get("tool_input") if "tool_input" in payload else payload.get("toolInput")
+        args = _decode_mapping_args(raw_input)
         return (tool_name if isinstance(tool_name, str) else ""), args
 
     tool_call = payload.get("toolCall")
@@ -115,23 +202,38 @@ def _extract_tool_and_args(payload: Mapping[str, Any], harness: str) -> tuple[st
         raw_name = payload.get("toolName")
         raw_args = payload.get("arguments")
 
-    if isinstance(raw_args, str):
-        try:
-            decoded = json.loads(raw_args)
-            raw_args = decoded if isinstance(decoded, dict) else {}
-        except ValueError:
-            raw_args = {}
-    args_dict = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    args_dict = _decode_mapping_args(raw_args)
     return (raw_name if isinstance(raw_name, str) else ""), args_dict
 
 
 def _extract_target_path(args: Mapping[str, Any], harness: str) -> str | None:
-    keys = _CLAUDE_CODE_PATH_KEYS if harness == "claude-code" else _ANTIGRAVITY_PATH_KEYS
+    if harness == "claude-code":
+        keys: tuple[str, ...] = _CLAUDE_CODE_PATH_KEYS
+    elif harness == "gemini-cli":
+        keys = _GEMINI_CLI_PATH_KEYS
+    else:
+        keys = _ANTIGRAVITY_PATH_KEYS
     for key in keys:
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return None
+
+
+def _normalize_posix_path(raw: str) -> str:
+    """Normalize slash separators and collapse lexical dot segments via posixpath.normpath."""
+    return posixpath.normpath(raw.strip().replace("\\", "/"))
+
+
+def _canonicalize_target(raw_target: str, base_dir: Path | None) -> Path:
+    """Lexically canonicalize dot segments before resolving against base_dir and symlinks."""
+    norm_raw = _normalize_posix_path(raw_target)
+    raw_path = Path(norm_raw)
+    if raw_path.is_absolute():
+        return Path(posixpath.normpath(raw_path.as_posix())).resolve()
+    anchor = base_dir if base_dir is not None else Path.cwd().resolve()
+    combined = posixpath.normpath(posixpath.join(anchor.as_posix(), norm_raw))
+    return Path(combined).resolve()
 
 
 def _resolve_root_and_target(
@@ -148,16 +250,8 @@ def _resolve_root_and_target(
             if isinstance(entry, str) and entry.strip():
                 workspace_dirs.append(Path(entry).resolve())
 
-    target = Path(raw_target)
-    if not target.is_absolute():
-        if cwd_path is not None:
-            target = (cwd_path / target).resolve()
-        elif workspace_dirs:
-            target = (workspace_dirs[0] / target).resolve()
-        else:
-            target = target.resolve()
-    else:
-        target = target.resolve()
+    base_dir = cwd_path if cwd_path is not None else (workspace_dirs[0] if workspace_dirs else None)
+    target = _canonicalize_target(raw_target, base_dir)
 
     # Check if an enclosing .git or .agents/ledger-rotate.json exists above target.
     probe = target.parent
@@ -196,7 +290,7 @@ def _estimate_projected_lines(
             return new_count
         return disk_lines
 
-    if tool_name in ("edit_file", "replace_file_content", "Edit"):
+    if tool_name in ("edit_file", "replace_file_content", "replace", "Edit"):
         old_s = args.get("Target")
         if not isinstance(old_s, str):
             old_s = args.get("TargetContent")
@@ -236,7 +330,7 @@ def _to_rel_posix(root: Path, target: Path) -> str | None:
         rel = target.relative_to(root.resolve())
     except ValueError:
         return None
-    return rel.as_posix()
+    return posixpath.normpath(rel.as_posix())
 
 
 def _extract_shell_command(args: Mapping[str, Any]) -> str | None:
@@ -427,12 +521,12 @@ def _segment_restores_live_ledger(
         if len(pos_args) >= 2:
             candidate_paths.extend(pos_args[1:])
 
+    norm_live = _normalize_posix_path(live_ledger_rel)
     for raw_path in candidate_paths:
-        norm = raw_path.replace("\\", "/").lstrip("./")
-        if norm == live_ledger_rel:
+        norm = _normalize_posix_path(raw_path)
+        if norm == norm_live:
             return True
-        path_obj = Path(raw_path)
-        resolved = path_obj.resolve() if path_obj.is_absolute() else (git_cwd / path_obj).resolve()
+        resolved = _canonicalize_target(raw_path, git_cwd)
         if resolved == live_resolved:
             return True
     return False
@@ -502,21 +596,7 @@ def _evaluate_shell_pre_merge(
                 f"merge-base {hazard.merge_base[:12]} lacks the first retained anchor. "
                 f"Use safe manual merge recovery: {hazard.safe_merge_recipe}"
             )
-            if harness == "claude-code":
-                return {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": (
-                            f"git-ledger-rotate [ledger.pre_merge_anchor_missing]: {reason}"
-                        ),
-                    }
-                }
-            return {
-                "decision": "deny",
-                "rule_id": "ledger.pre_merge_anchor_missing",
-                "reason": reason,
-            }
+            return _deny_response(harness, "ledger.pre_merge_anchor_missing", reason)
 
     return _allow_response(harness)
 
@@ -526,17 +606,32 @@ def decide_hook(
     *,
     stderr: TextIO | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a PreToolUse hook payload and return the harness-specific decision JSON."""
+    """Evaluate a PreToolUse/BeforeTool hook payload and return the harness-specific decision JSON."""
+    raw_event = str(
+        payload.get("hook_event_name")
+        or payload.get("hookEventName")
+        or payload.get("event")
+        or ""
+    ).strip()
+    if raw_event in _NON_PRETOOL_EVENTS:
+        return {}
+
     harness = detect_harness(payload)
     tool_name, args = _extract_tool_and_args(payload, harness)
 
-    shell_tools = CLAUDE_CODE_SHELL_TOOLS if harness == "claude-code" else ANTIGRAVITY_SHELL_TOOLS
+    if harness == "claude-code":
+        shell_tools = CLAUDE_CODE_SHELL_TOOLS
+        watched_tools = CLAUDE_CODE_MUTATION_TOOLS
+    elif harness == "gemini-cli":
+        shell_tools = GEMINI_CLI_SHELL_TOOLS
+        watched_tools = GEMINI_CLI_MUTATION_TOOLS
+    else:
+        shell_tools = ANTIGRAVITY_SHELL_TOOLS
+        watched_tools = ANTIGRAVITY_MUTATION_TOOLS
+
     if tool_name in shell_tools:
         return _evaluate_shell_pre_merge(payload, args, harness)
 
-    watched_tools = (
-        CLAUDE_CODE_MUTATION_TOOLS if harness == "claude-code" else ANTIGRAVITY_MUTATION_TOOLS
-    )
     if tool_name not in watched_tools:
         return _allow_response(harness)
 
@@ -550,42 +645,46 @@ def decide_hook(
     except (LedgerError, OSError, ValueError):
         return _allow_response(harness)
 
-    rel_target = _to_rel_posix(root, resolved_target)
+    root_resolved = root.resolve()
+    rel_target = _to_rel_posix(root_resolved, resolved_target)
 
-    # 1. Frozen shard immutability guard.
-    manifest_path = root / cfg.frozen_manifest
+    # 1. Frozen manifest immutability guard (canonicalized against dot-segment traversal).
+    norm_manifest = _normalize_posix_path(cfg.frozen_manifest)
+    manifest_path = Path(posixpath.normpath(posixpath.join(root_resolved.as_posix(), norm_manifest)))
+    manifest_resolved = manifest_path.resolve()
+    if (manifest_path.is_file() or cfg.config_source != "defaults") and (
+        (rel_target is not None and rel_target == norm_manifest)
+        or resolved_target == manifest_resolved
+    ):
+        reason = (
+            f"Frozen ledger manifest '{cfg.frozen_manifest}' is managed exclusively by "
+            "git-ledger-rotate. Run 'git-ledger-rotate rotate' instead of editing it directly."
+        )
+        return _deny_response(harness, "ledger.frozen_manifest_immutable", reason)
+
+    # 2. Frozen shard immutability guard.
     if manifest_path.is_file():
         try:
             entries = parse_frozen_manifest(manifest_path.read_text(encoding="utf-8"))
         except (LedgerError, OSError, UnicodeDecodeError):
             entries = ()
         for entry in entries:
-            entry_resolved = (root / entry.path).resolve()
-            if (rel_target is not None and rel_target == entry.path) or resolved_target == entry_resolved:
+            norm_entry = _normalize_posix_path(entry.path)
+            entry_resolved = Path(
+                posixpath.normpath(posixpath.join(root_resolved.as_posix(), norm_entry))
+            ).resolve()
+            if (rel_target is not None and rel_target == norm_entry) or resolved_target == entry_resolved:
                 reason = (
                     f"Frozen ledger shard '{entry.path}' is immutable (sealed sha256="
                     f"{entry.sha256[:12]}... in '{cfg.frozen_manifest}'). "
                     f"Append corrections to '{cfg.live_ledger}' instead."
                 )
-                if harness == "claude-code":
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": (
-                                f"git-ledger-rotate [ledger.frozen_shard_immutable]: {reason}"
-                            ),
-                        }
-                    }
-                return {
-                    "decision": "deny",
-                    "rule_id": "ledger.frozen_shard_immutable",
-                    "reason": reason,
-                }
+                return _deny_response(harness, "ledger.frozen_shard_immutable", reason)
 
-    # 2. Live ledger line-cap advisory guard (non-blocking allow with warning).
-    live_path = (root / cfg.live_ledger).resolve()
-    if (rel_target is not None and rel_target == cfg.live_ledger) or resolved_target == live_path:
+    # 3. Live ledger line-cap advisory guard (non-blocking allow with warning).
+    norm_live = _normalize_posix_path(cfg.live_ledger)
+    live_path = Path(posixpath.normpath(posixpath.join(root_resolved.as_posix(), norm_live))).resolve()
+    if (rel_target is not None and rel_target == norm_live) or resolved_target == live_path:
         try:
             disk_lines = (
                 len(live_path.read_text(encoding="utf-8", errors="replace").splitlines())
@@ -603,20 +702,6 @@ def decide_hook(
             )
             err_stream = stderr if stderr is not None else sys.stderr
             err_stream.write(f"git-ledger-rotate [ledger.live_line_cap_advisory]: {advisory}\n")
-            if harness == "claude-code":
-                return {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                        "permissionDecisionReason": (
-                            f"git-ledger-rotate [ledger.live_line_cap_advisory]: {advisory}"
-                        ),
-                    }
-                }
-            return {
-                "decision": "allow",
-                "rule_id": "ledger.live_line_cap_advisory",
-                "warning": advisory,
-            }
+            return _advisory_response(harness, "ledger.live_line_cap_advisory", advisory)
 
     return _allow_response(harness)
