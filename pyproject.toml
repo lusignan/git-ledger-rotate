@@ -5,14 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "git-ledger-rotate"
 version = "0.2.0"
-description = "Lossless, union-merge-safe archival rotation and SHA-256 immutability verification for append-only Markdown ledgers in Git."
+description = "Lossless Git merge=union Markdown ledger rotation preserving unmerged branch anchors with atomic 3-file swaps & SHA-256 shard seals"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [
   { name = "Zac de Lusignan" },
 ]
-keywords = ["git", "ledger", "markdown", "archive", "merge-union", "sha256", "pre-commit"]
+keywords = [
+  "ai-agents",
+  "git",
+  "audit-log",
+  "ledger",
+  "claude-code",
+  "gemini-cli",
+  "antigravity",
+  "zero-dependencies",
+  "developer-tools",
+]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -45,7 +55,7 @@ where = ["src"]
 git_ledger_rotate = ["py.typed"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.10"
 strict = true
 mypy_path = "src"
 warn_unreachable = true
@@ -56,3 +66,7 @@ line-length = 110
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
