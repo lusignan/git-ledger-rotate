@@ -23,6 +23,7 @@ DEFAULT_RECORD_DATE_PATTERNS: tuple[str, ...] = (
 )
 DEFAULT_ENFORCE_SHARD_POINTERS = False
 DEFAULT_ENFORCE_PRE_MERGE_ANCHOR_CHECK = False
+DEFAULT_ADVISORY_WARN_FRACTION = 0.90
 
 ENV_CONFIG_VAR = "GIT_LEDGER_ROTATE_CONFIG"
 
@@ -36,6 +37,7 @@ _KNOWN_CONFIG_KEYS = frozenset(
         "archive_prefix",
         "frozen_manifest",
         "max_live_lines",
+        "advisory_warn_fraction",
         "records_start_marker",
         "preserved_sentinels",
         "record_date_patterns",
@@ -110,6 +112,7 @@ class LedgerConfig:
     archive_prefix: str = DEFAULT_ARCHIVE_PREFIX
     frozen_manifest: str = DEFAULT_FROZEN_MANIFEST
     max_live_lines: int = DEFAULT_MAX_LIVE_LINES
+    advisory_warn_fraction: float = DEFAULT_ADVISORY_WARN_FRACTION
     records_start_marker: str = DEFAULT_RECORDS_START_MARKER
     preserved_sentinels: tuple[str, ...] = DEFAULT_PRESERVED_SENTINELS
     record_date_patterns: tuple[str, ...] = DEFAULT_RECORD_DATE_PATTERNS
@@ -146,6 +149,18 @@ class LedgerConfig:
         if type(self.max_live_lines) is not int or self.max_live_lines <= 0:
             raise LedgerError(
                 f"Config field 'max_live_lines' must be a positive integer, got: {self.max_live_lines!r}",
+                exit_code=2,
+                rule_id="ledger.invalid_config",
+            )
+
+        if (
+            isinstance(self.advisory_warn_fraction, bool)
+            or not isinstance(self.advisory_warn_fraction, (int, float))
+            or not (0.0 <= float(self.advisory_warn_fraction) <= 1.0)
+        ):
+            raise LedgerError(
+                "Config field 'advisory_warn_fraction' must be a number in [0.0, 1.0], "
+                f"got: {self.advisory_warn_fraction!r}",
                 exit_code=2,
                 rule_id="ledger.invalid_config",
             )
@@ -851,6 +866,7 @@ def _build_config_from_mapping(raw: Mapping[str, Any], *, source: str) -> Ledger
         archive_prefix=raw.get("archive_prefix", DEFAULT_ARCHIVE_PREFIX),
         frozen_manifest=raw.get("frozen_manifest", DEFAULT_FROZEN_MANIFEST),
         max_live_lines=raw.get("max_live_lines", DEFAULT_MAX_LIVE_LINES),
+        advisory_warn_fraction=raw.get("advisory_warn_fraction", DEFAULT_ADVISORY_WARN_FRACTION),
         records_start_marker=raw.get("records_start_marker", DEFAULT_RECORDS_START_MARKER),
         preserved_sentinels=_tuple_of_str("preserved_sentinels", DEFAULT_PRESERVED_SENTINELS),
         record_date_patterns=_tuple_of_str("record_date_patterns", DEFAULT_RECORD_DATE_PATTERNS),

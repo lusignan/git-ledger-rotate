@@ -694,11 +694,24 @@ def decide_hook(
         except OSError:
             return _allow_response(harness)
         projected_lines = _estimate_projected_lines(tool_name, args, disk_lines)
-        if max(disk_lines, projected_lines) > cfg.max_live_lines:
+        peak_lines = max(disk_lines, projected_lines)
+        warn_frac = float(cfg.advisory_warn_fraction)
+        warn_threshold = int(cfg.max_live_lines * warn_frac) if 0.0 < warn_frac < 1.0 else cfg.max_live_lines
+        if peak_lines > cfg.max_live_lines:
             advisory = (
                 f"Live ledger '{cfg.live_ledger}' has {disk_lines} lines on disk "
                 f"(projected {projected_lines}), exceeding max_live_lines={cfg.max_live_lines}. "
                 "Rotate archived entries with: git-ledger-rotate --plan (or git-ledger-rotate plan)"
+            )
+            err_stream = stderr if stderr is not None else sys.stderr
+            err_stream.write(f"git-ledger-rotate [ledger.live_line_cap_advisory]: {advisory}\n")
+            return _advisory_response(harness, "ledger.live_line_cap_advisory", advisory)
+        if 0.0 < warn_frac < 1.0 and warn_threshold > 0 and peak_lines >= warn_threshold:
+            pct = int(round((peak_lines / cfg.max_live_lines) * 100))
+            advisory = (
+                f"Live ledger '{cfg.live_ledger}' has {disk_lines} lines on disk "
+                f"(projected {projected_lines}; {pct}% of max_live_lines={cfg.max_live_lines}). "
+                "Plan archival rotation soon with: git-ledger-rotate --plan (or git-ledger-rotate plan)"
             )
             err_stream = stderr if stderr is not None else sys.stderr
             err_stream.write(f"git-ledger-rotate [ledger.live_line_cap_advisory]: {advisory}\n")

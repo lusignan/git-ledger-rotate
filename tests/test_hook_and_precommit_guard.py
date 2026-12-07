@@ -660,6 +660,58 @@ class HookAndPrecommitGuardTests(unittest.TestCase):
             self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
             self.assertEqual(json.loads(probe_proc.stdout), [])
 
+    def test_early_advisory_warn_fraction_triggers_at_ninety_percent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".agents").mkdir(parents=True)
+            (root / "docs/decisions").mkdir(parents=True)
+            (root / ".agents/ledger-rotate.json").write_text(
+                json.dumps(
+                    {
+                        "live_ledger": "docs/decisions/DECISIONS.md",
+                        "max_live_lines": 100,
+                        "advisory_warn_fraction": 0.90,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            live = root / "docs/decisions/DECISIONS.md"
+
+            # Below 90% (85 lines): silent allow
+            live.write_text("line\n" * 85, encoding="utf-8")
+            err_low = io.StringIO()
+            res_low = decide_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(root),
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {"Path": str(live), "Target": "line", "Replacement": "line"},
+                    },
+                },
+                stderr=err_low,
+            )
+            self.assertEqual(res_low.get("decision"), "allow")
+            self.assertEqual(err_low.getvalue(), "")
+
+            # At 92% (92/100 lines): early advisory fires before hard cap breach
+            live.write_text("line\n" * 92, encoding="utf-8")
+            err_hi = io.StringIO()
+            res_hi = decide_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(root),
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {"Path": str(live), "Target": "line", "Replacement": "line"},
+                    },
+                },
+                stderr=err_hi,
+            )
+            self.assertEqual(res_hi.get("decision"), "allow")
+            self.assertIn("ledger.live_line_cap_advisory", err_hi.getvalue())
+            self.assertIn("92%", err_hi.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
