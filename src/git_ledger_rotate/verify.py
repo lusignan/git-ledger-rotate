@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from git_ledger_rotate.config import (
@@ -18,6 +19,10 @@ from git_ledger_rotate.config import (
     parse_frozen_manifest,
 )
 from git_ledger_rotate.parser import (
+    _compute_fenced_ranges_with_status,
+    _is_lf_or_crlf_only,
+    _offset_in_fences,
+    _ShardScanMeta,
     _sparse_candidate_lines,
     check_markdown_contiguity,
     check_structured_format,
@@ -28,6 +33,25 @@ from git_ledger_rotate.parser import (
 )
 
 _POINTER_BULLET_RE = re.compile(r"^\s*-\s+Frozen shard:\s+`?([^\s`(]+)`?(?:\s+\(|$)")
+_FROZEN_SHARD_RE = re.compile(r"Frozen shard:")
+
+
+@functools.lru_cache(maxsize=32)
+def _compile_shard_name_patterns(
+    archive_prefix: str,
+    expected_ext: str,
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    esc_prefix = re.escape(archive_prefix)
+    esc_ext = re.escape(expected_ext)
+    range_re = re.compile(
+        rf"^{esc_prefix}_(\d{{4}}-\d{{2}}-\d{{2}})_to_(\d{{4}}-\d{{2}}-\d{{2}}){esc_ext}$"
+    )
+    month_re = re.compile(rf"^{esc_prefix}_(\d{{4}}-\d{{2}}){esc_ext}$")
+    shard_re = re.compile(
+        rf"^{esc_prefix}_"
+        rf"(?:20\d{{2}}-\d{{2}}-\d{{2}}_to_20\d{{2}}-\d{{2}}-\d{{2}}|20\d{{2}}-\d{{2}}){esc_ext}$"
+    )
+    return range_re, month_re, shard_re
 
 
 @dataclass(frozen=True)
@@ -101,11 +125,137 @@ def _scan_live_ledger(
     live_text: str,
     sentinel_set: frozenset[str],
     sealed_headers: Mapping[str, tuple[str, int]],
-) -> tuple[list[str], set[str], list[str], bool]:
+    *,
+    cfg: LedgerConfig | None = None,
+    is_structured: bool = False,
+    sealed_first_chars: frozenset[str] | None = None,
+    has_subheading_out: list[bool] | None = None,
+) -> tuple[
+    int,
+    list[str] | None,
+    set[str],
+    list[str],
+    bool,
+    tuple[list[tuple[int, int]], int | None] | None,
+    bool,
+]:
     """Single-pass non-fenced scanner for line count, sentinels, pointers, and resurrection prefilter."""
-    raw_lines = live_text.splitlines()
     found_sentinels: set[str] = set()
     referenced_shards: list[str] = []
+    if _is_lf_or_crlf_only(live_text):
+        text_len = len(live_text)
+        find, rfind = live_text.find, live_text.rfind
+        raw_opt: list[str] | None = None
+        has_resurrection = False
+        if sealed_headers:
+            if sealed_first_chars is not None and len(sealed_first_chars) == 1:
+                nl_count = live_text.count("\n")
+                live_lines = (
+                    (nl_count if live_text.endswith("\n") else nl_count + 1) if live_text else 0
+                )
+                first_ch = next(iter(sealed_first_chars))
+                has_cr = "\r" in live_text
+                track_sub = first_ch == "#" and has_subheading_out is not None
+                saw_quad_hash = False
+                completed_full_scan = True
+                pos = find(first_ch, 0)
+                hits = 0
+                while pos != -1:
+                    hits += 1
+                    if hits > 2048:
+                        raw_opt = live_text.splitlines()
+                        live_lines = len(raw_opt)
+                        has_resurrection = not sealed_headers.keys().isdisjoint(raw_opt)
+                        completed_full_scan = False
+                        break
+                    if pos == 0 or live_text[pos - 1] == "\n":
+                        if track_sub and not saw_quad_hash and live_text.startswith("####", pos):
+                            saw_quad_hash = True
+                        le = find("\n", pos)
+                        if le == -1:
+                            le = text_len
+                        cand = (
+                            live_text[pos : le - 1]
+                            if (has_cr and le > pos and live_text[le - 1] == "\r")
+                            else live_text[pos:le]
+                        )
+                        if cand in sealed_headers:
+                            has_resurrection = True
+                            completed_full_scan = False
+                            break
+                        pos = find(first_ch, le + 1) if le < text_len else -1
+                    else:
+                        pos = find(first_ch, pos + 1)
+                if track_sub and completed_full_scan and has_subheading_out is not None:
+                    has_subheading_out.append(saw_quad_hash)
+            else:
+                raw_opt = live_text.splitlines()
+                live_lines = len(raw_opt)
+                has_resurrection = not sealed_headers.keys().isdisjoint(raw_opt)
+        else:
+            nl_count = live_text.count("\n")
+            live_lines = (nl_count if live_text.endswith("\n") else nl_count + 1) if live_text else 0
+        fenced_status: tuple[list[tuple[int, int]], int | None] = (
+            _compute_fenced_ranges_with_status(live_text)
+            if ("`" in live_text and "```" in live_text)
+            else ([], None)
+        )
+        fenced_ranges = fenced_status[0]
+        for sentinel in sentinel_set:
+            if not sentinel:
+                continue
+            pos, f_idx = find(sentinel, 0), 0
+            while pos != -1:
+                ls, le = rfind("\n", 0, pos) + 1, find("\n", pos)
+                le = text_len if le == -1 else le
+                in_f, f_idx = _offset_in_fences(ls, fenced_ranges, f_idx)
+                if not in_f and live_text[ls:le].strip() == sentinel:
+                    found_sentinels.add(sentinel)
+                    break
+                pos = find(sentinel, le + 1) if le < text_len else -1
+        f_idx = 0
+        last_le = -1
+        fs_pos = find("F", 0)
+        fs_hits = 0
+        while fs_pos != -1:
+            fs_hits += 1
+            if fs_hits > 512:
+                for fs_match in _FROZEN_SHARD_RE.finditer(live_text, fs_pos):
+                    pos = fs_match.start()
+                    if pos <= last_le:
+                        continue
+                    ls, le = rfind("\n", 0, pos) + 1, find("\n", pos)
+                    le = text_len if le == -1 else le
+                    last_le = le
+                    in_f, f_idx = _offset_in_fences(ls, fenced_ranges, f_idx)
+                    if not in_f:
+                        m = _POINTER_BULLET_RE.match(live_text[ls:le].rstrip())
+                        if m is not None:
+                            referenced_shards.append(m.group(1).replace("\\", "/"))
+                break
+            if live_text.startswith("Frozen shard:", fs_pos):
+                if fs_pos > last_le:
+                    ls, le = rfind("\n", 0, fs_pos) + 1, find("\n", fs_pos)
+                    le = text_len if le == -1 else le
+                    last_le = le
+                    in_f, f_idx = _offset_in_fences(ls, fenced_ranges, f_idx)
+                    if not in_f:
+                        m = _POINTER_BULLET_RE.match(live_text[ls:le].rstrip())
+                        if m is not None:
+                            referenced_shards.append(m.group(1).replace("\\", "/"))
+                    fs_pos = find("F", le + 1) if le < text_len else -1
+                    continue
+            fs_pos = find("F", fs_pos + 1)
+        return (
+            live_lines,
+            raw_opt,
+            found_sentinels,
+            referenced_shards,
+            has_resurrection,
+            fenced_status,
+            True,
+        )
+    raw_lines = live_text.splitlines()
     has_fences = "```" in live_text
     has_pointer = "Frozen shard:" in live_text
     sentinel_firsts = frozenset(tok[0] for tok in sentinel_set if tok)
@@ -160,7 +310,15 @@ def _scan_live_ledger(
             if match is not None:
                 referenced_shards.append(match.group(1).replace("\\", "/"))
 
-    return raw_lines, found_sentinels, referenced_shards, has_resurrection_candidate
+    return (
+        len(raw_lines),
+        raw_lines,
+        found_sentinels,
+        referenced_shards,
+        has_resurrection_candidate,
+        None,
+        False,
+    )
 
 
 def _check_span_overlap(
@@ -197,17 +355,35 @@ def verify_repository(
     effective_cfg = cfg if cfg is not None else load_config(root)
     issues: list[VerifyIssue] = []
 
-    manifest_path = root / effective_cfg.frozen_manifest
+    root_str = os.fspath(root)
+    manifest_file_str = os.path.join(root_str, effective_cfg.frozen_manifest)
+    manifest_present = False
     manifest_entries: tuple[FrozenShardEntry, ...] = ()
     listed_paths: set[str] = set()
     listed_sha_by_path: dict[str, str] = {}
 
     # 1. Parse frozen manifest if present.
-    if manifest_path.is_file():
+    manifest_text: str | None = None
+    try:
+        with open(manifest_file_str, encoding="utf-8") as mf:
+            manifest_text = mf.read()
+        manifest_present = True
+    except (FileNotFoundError, IsADirectoryError):
+        pass
+    except (UnicodeDecodeError, OSError) as exc:
+        if not (isinstance(exc, PermissionError) and os.path.isdir(manifest_file_str)):
+            manifest_present = True
+            issues.append(
+                VerifyIssue(
+                    "invalid_manifest",
+                    effective_cfg.frozen_manifest,
+                    f"Malformed frozen manifest: {exc}",
+                )
+            )
+    if manifest_text is not None:
         try:
-            manifest_text = manifest_path.read_text(encoding="utf-8")
             manifest_entries = parse_frozen_manifest(manifest_text)
-        except (LedgerError, UnicodeDecodeError, OSError) as exc:
+        except LedgerError as exc:
             issues.append(
                 VerifyIssue(
                     code="invalid_manifest",
@@ -231,27 +407,34 @@ def verify_repository(
 
     # 2. Recompute SHA-256, validate date ranges/chronology, format, contiguity, and sealed headers.
     sealed_headers: dict[str, tuple[str, int]] = {}
+    sealed_first_chars: set[str] = set()
     sealed_uids: dict[str, tuple[str, int]] = {}
-    valid_date_cache: dict[str, bool] = {}
     prior_spans: list[tuple[str, str, str]] = []
     seen_step2: set[str] = set()
     expected_ext = ledger_extension(effective_cfg.live_ledger)
     fmt = ledger_format(effective_cfg.live_ledger)
     is_structured = fmt in ("jsonl", "csv", "tsv")
-    esc_prefix = re.escape(effective_cfg.archive_prefix)
-    esc_ext = re.escape(expected_ext)
-    range_name_re = re.compile(
-        rf"^{esc_prefix}_(\d{{4}}-\d{{2}}-\d{{2}})_to_(\d{{4}}-\d{{2}}-\d{{2}}){esc_ext}$"
+    range_name_re, month_name_re, shard_name_re = _compile_shard_name_patterns(
+        effective_cfg.archive_prefix,
+        expected_ext,
     )
-    month_name_re = re.compile(rf"^{esc_prefix}_(\d{{4}}-\d{{2}}){esc_ext}$")
 
     for entry in manifest_entries:
         is_duplicate = entry.path in seen_step2
         if not is_duplicate:
             seen_step2.add(entry.path)
 
-        shard_file = root / entry.path
-        if not shard_file.is_file():
+        shard_path_str = os.path.join(root_str, entry.path)
+        shard_bytes: bytes | None = None
+        try:
+            with open(shard_path_str, "rb") as sf:
+                shard_bytes = sf.read()
+        except (FileNotFoundError, IsADirectoryError):
+            pass
+        except PermissionError:
+            if os.path.isfile(shard_path_str):
+                raise
+        if shard_bytes is None:
             issues.append(
                 VerifyIssue(
                     code="missing_shard",
@@ -285,7 +468,6 @@ def verify_repository(
                 prior_spans.append((entry.path, span_start, span_end))
             continue
 
-        shard_bytes = shard_file.read_bytes()
         actual_sha = hashlib.sha256(shard_bytes).hexdigest()
         if actual_sha != entry.sha256:
             issues.append(
@@ -300,16 +482,24 @@ def verify_repository(
             )
 
         shard_text = shard_bytes.decode("utf-8", errors="replace")
-        shard_headers = scan_shard_headers(shard_text, effective_cfg, valid_date_cache)
+        s_meta_box: list[_ShardScanMeta] = []
+        shard_headers = scan_shard_headers(
+            shard_text, effective_cfg, fmt=fmt, meta_out=s_meta_box
+        )
         if is_structured:
             for code, msg in check_structured_format(shard_text, fmt):
                 issues.append(VerifyIssue(code=code, path=entry.path, message=msg))
         else:
+            s_meta = s_meta_box[0] if s_meta_box else None
             contiguity_issues, shard_uids = check_markdown_contiguity(
                 shard_text,
                 effective_cfg,
                 is_shard=True,
                 precomputed_headers=shard_headers,
+                precomputed_fences=s_meta.fenced_status if s_meta is not None else None,
+                precomputed_is_lf_crlf=s_meta.is_lf_crlf if s_meta is not None else None,
+                precomputed_header_offsets=s_meta.header_offsets if s_meta is not None else None,
+                precomputed_marker_after=s_meta.marker_after if s_meta is not None else None,
             )
             for code, msg in contiguity_issues:
                 issues.append(VerifyIssue(code=code, path=entry.path, message=msg))
@@ -331,27 +521,31 @@ def verify_repository(
                     else:
                         sealed_uids[uid] = (entry.path, uid_line)
         if not is_duplicate:
-            for start_line, _iso_date, hdr in shard_headers:
-                prior_origin = sealed_headers.get(hdr)
-                if prior_origin is not None:
-                    origin_shard, origin_line = prior_origin
-                    hdr_sha = hashlib.sha256(hdr.encode("utf-8")).hexdigest()[:12]
-                    issues.append(
-                        VerifyIssue(
-                            code="overlapping_shard_dates",
-                            path=entry.path,
-                            message=(
-                                f"Line {start_line} duplicates sealed record header {hdr!r} "
-                                f"(sha256={hdr_sha}) already archived in "
-                                f"'{origin_shard}':{origin_line}."
-                            ),
+            if sealed_headers:
+                for start_line, _iso_date, hdr in shard_headers:
+                    prior_origin = sealed_headers.get(hdr)
+                    if prior_origin is not None:
+                        origin_shard, origin_line = prior_origin
+                        hdr_sha = hashlib.sha256(hdr.encode("utf-8")).hexdigest()[:12]
+                        issues.append(
+                            VerifyIssue(
+                                code="overlapping_shard_dates",
+                                path=entry.path,
+                                message=(
+                                    f"Line {start_line} duplicates sealed record header {hdr!r} "
+                                    f"(sha256={hdr_sha}) already archived in "
+                                    f"'{origin_shard}':{origin_line}."
+                                ),
+                            )
                         )
-                    )
+            entry_path = entry.path
             for start_line, _iso_date, hdr in shard_headers:
                 if hdr not in sealed_headers:
-                    sealed_headers[hdr] = (entry.path, start_line)
+                    sealed_headers[hdr] = (entry_path, start_line)
+                    if hdr:
+                        sealed_first_chars.add(hdr[0])
 
-        shard_name = PurePosixPath(entry.path).name
+        shard_name = entry.path.rsplit("/", 1)[-1]
         m_range = range_name_re.match(shard_name)
         m_month = month_name_re.match(shard_name)
 
@@ -424,10 +618,6 @@ def verify_repository(
             prior_spans.append((entry.path, eff_start, eff_end))
 
     # 3. Detect unlisted shards on disk under archive_dir.
-    shard_name_re = re.compile(
-        rf"^{esc_prefix}_"
-        rf"(?:20\d{{2}}-\d{{2}}-\d{{2}}_to_20\d{{2}}-\d{{2}}-\d{{2}}|20\d{{2}}-\d{{2}}){esc_ext}$"
-    )
     archive_dir_path = (
         root if effective_cfg.archive_dir in ("", ".") else root / effective_cfg.archive_dir
     )
@@ -467,7 +657,7 @@ def verify_repository(
                 head_entries = parse_frozen_manifest(head_manifest_text)
             except LedgerError:
                 head_entries = ()
-            if head_entries and not manifest_path.is_file():
+            if head_entries and not manifest_present:
                 issues.append(
                     VerifyIssue(
                         code="manifest_tampered",
@@ -506,9 +696,18 @@ def verify_repository(
                         )
 
     # 5. Verify live ledger presence, referenced shards, preserved sentinels, and line cap.
-    live_path = root / effective_cfg.live_ledger
+    live_path_str = os.path.join(root_str, effective_cfg.live_ledger)
     live_lines = 0
-    if not live_path.is_file():
+    live_text: str | None = None
+    try:
+        with open(live_path_str, encoding="utf-8") as lf:
+            live_text = lf.read()
+    except (FileNotFoundError, IsADirectoryError):
+        pass
+    except PermissionError:
+        if os.path.isfile(live_path_str):
+            raise
+    if live_text is None:
         issues.append(
             VerifyIssue(
                 code="missing_live_ledger",
@@ -517,15 +716,20 @@ def verify_repository(
             )
         )
     else:
-        live_text = live_path.read_text(encoding="utf-8")
         sentinel_set = frozenset(effective_cfg.preserved_sentinels)
+        live_sub_box: list[bool] = []
         (
-            live_raw_lines,
-            found_sentinels,
-            referenced_shards,
-            has_resurrection_candidate,
-        ) = _scan_live_ledger(live_text, sentinel_set, sealed_headers)
-        live_lines = len(live_raw_lines)
+            live_lines, live_raw_lines, found_sentinels, referenced_shards,
+            has_resurrection_candidate, live_fences, live_lf_crlf,
+        ) = _scan_live_ledger(
+            live_text,
+            sentinel_set,
+            sealed_headers,
+            cfg=effective_cfg,
+            is_structured=is_structured,
+            sealed_first_chars=frozenset(sealed_first_chars) if sealed_first_chars else None,
+            has_subheading_out=live_sub_box if not is_structured else None,
+        )
 
         if effective_cfg.enforce_shard_pointers:
             referenced_set = set(referenced_shards)
@@ -599,6 +803,9 @@ def verify_repository(
                 live_text,
                 effective_cfg,
                 precomputed_lines=live_raw_lines,
+                precomputed_fences=live_fences,
+                precomputed_is_lf_crlf=live_lf_crlf if live_fences is not None else None,
+                precomputed_has_subheading=live_sub_box[0] if live_sub_box else None,
             )
             for code, msg in live_contiguity_issues:
                 issues.append(VerifyIssue(code=code, path=effective_cfg.live_ledger, message=msg))

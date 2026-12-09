@@ -7,13 +7,19 @@ import hashlib
 import io
 import json
 import re
+import sys
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from git_ledger_rotate.config import DEFAULT_RECORD_DATE_PATTERNS, LedgerConfig, LedgerError
+from git_ledger_rotate.config import (
+    DEFAULT_RECORD_DATE_PATTERNS,
+    LedgerConfig,
+    LedgerError,
+    is_valid_iso_date,
+)
 
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATE_LEADING_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})(?:$|[\sT])")
@@ -75,12 +81,29 @@ _SINGLETON_FIELD_KEYS = frozenset(
     }
 )
 _SUBHEADING_RE = re.compile(r"^(#{4,6})[^\S\r\n]+([^\r\n]+)", re.MULTILINE)
+_SUBHEADING_PREFILTER_RE = re.compile(r"####")
+_UID_PREFILTER_RE = re.compile(r"<!--\s*ledger-uid")
 _BOLD_FIELD_RE = re.compile(
     r"^(?:[-*][^\S\r\n]+)?\*\*(?:(?P<boldkey1>[A-Za-z][A-Za-z0-9 _/-]{0,40}?):\*\*|"
     r"(?P<boldkey2>[A-Za-z][A-Za-z0-9 _/-]{0,40}?)\*\*[^\S\r\n]*:)(?:[^\S\r\n]|$)",
     re.MULTILINE,
 )
 _PLAIN_LINE_RE = re.compile(r"^(?:[-*][ \t]+)?([A-Za-z][A-Za-z0-9_-]{1,30}):[ \t]+\S")
+if sys.version_info >= (3, 11):
+    _PLAIN_LINE_NL_RE = re.compile(
+        r"\n(?>(?:[-*][ \t]++)?([A-Za-z][A-Za-z0-9_-]{1,30}+)):[ \t]++\S"
+    )
+    _PLAIN_LINE_NL_FAST_RE = re.compile(
+        r"\n(?>(?:[-*][ \t]++)?[A-Za-z][A-Za-z0-9_-]{1,30}+):[ \t]++\S"
+    )
+else:
+    _PLAIN_LINE_NL_RE = re.compile(
+        r"\n(?:[-*][ \t]+)?([A-Za-z][A-Za-z0-9_-]{1,30}):[ \t]+\S"
+    )
+    _PLAIN_LINE_NL_FAST_RE = _PLAIN_LINE_NL_RE
+_TRIPLE_BACKTICK_RE = re.compile(r"```")
+_BOUNDED_ISO_DATE_CACHE: dict[str, bool] = {}
+_BOUNDED_ISO_DATE_CACHE_LIMIT = 4096
 
 
 def ledger_extension(path: str) -> str:
@@ -667,8 +690,9 @@ def parse_ledger(text: str, cfg: LedgerConfig) -> ParsedLedger:
     marker_idx: int | None = None
     sentinels_found: list[str] = []
     record_starts: list[tuple[int, str]] = []
-    valid_date_cache: dict[str, bool] = {}
-    fromisoformat = datetime.date.fromisoformat
+    valid_date_cache = _BOUNDED_ISO_DATE_CACHE
+    if len(valid_date_cache) >= _BOUNDED_ISO_DATE_CACHE_LIMIT:
+        valid_date_cache.clear()
 
     for idx in scan_indices:
         line = raw_lines[idx]
@@ -729,12 +753,9 @@ def parse_ledger(text: str, cfg: LedgerConfig) -> ParsedLedger:
         if candidate is not None:
             is_valid = valid_date_cache.get(candidate)
             if is_valid is None:
-                try:
-                    fromisoformat(candidate)
-                    is_valid = True
-                except ValueError:
-                    is_valid = False
-                valid_date_cache[candidate] = is_valid
+                is_valid = is_valid_iso_date(candidate)
+                if len(valid_date_cache) < _BOUNDED_ISO_DATE_CACHE_LIMIT:
+                    valid_date_cache[candidate] = is_valid
             if is_valid:
                 iso_date = candidate
         if iso_date is None:
@@ -892,6 +913,32 @@ def _compile_multiline_record_pattern(patterns: tuple[str, ...]) -> re.Pattern[s
         return None
 
 
+@functools.lru_cache(maxsize=32)
+def _compile_newline_record_pattern(
+    patterns: tuple[str, ...],
+) -> tuple[re.Pattern[str], re.Pattern[str]] | None:
+    rewritten: list[str] = []
+    for pat in patterns:
+        safe = None if "$" in pat else _rewrite_single_line_ws(pat)
+        if safe is None or not safe.startswith("^"):
+            return None
+        rewritten.append(f"(?:{safe[1:]})")
+    if not rewritten:
+        return None
+    alt = "|".join(rewritten)
+    try:
+        return re.compile(f"(?:{alt})[^\\r\\n]*"), re.compile(f"\\n(?:{alt})[^\\r\\n]*")
+    except re.error:
+        return None
+
+
+class _ShardScanMeta(NamedTuple):
+    header_offsets: list[int]
+    fenced_status: tuple[list[tuple[int, int]], int | None]
+    is_lf_crlf: bool
+    marker_after: int
+
+
 def _compute_fenced_ranges_with_status(text: str) -> tuple[list[tuple[int, int]], int | None]:
     """Return (sorted non-overlapping fenced byte ranges, offset of unclosed opening fence or None)."""
     ranges: list[tuple[int, int]] = []
@@ -900,31 +947,132 @@ def _compute_fenced_ranges_with_status(text: str) -> tuple[list[tuple[int, int]]
     find = text.find
     rfind = text.rfind
     text_len = len(text)
-    pos = find("```", 0)
+    last_line_end = -1
+    pos = find("`", 0)
+    non_fence_hits = 0
     while pos != -1:
-        line_start = rfind("\n", 0, pos) + 1
-        line_end = find("\n", pos)
-        if line_end == -1:
-            line_end = text_len
-        lead_len = pos - line_start
-        if lead_len <= 3 and (lead_len == 0 or text[line_start:pos] == " " * lead_len):
-            tick_end = pos + 3
-            while tick_end < line_end and text[tick_end] == "`":
-                tick_end += 1
-            tick_count = tick_end - pos
-            if fence_len == 0:
-                fence_len = tick_count
-                open_start = line_start
-            elif tick_count >= fence_len and not text[tick_end:line_end].strip():
-                end_off = line_end - 1 if line_end > line_start and text[line_end - 1] == "\r" else line_end
-                ranges.append((open_start, end_off))
-                fence_len = 0
-        pos = find("```", line_end + 1) if line_end < text_len else -1
+        if pos <= last_line_end:
+            pos = find("`", last_line_end + 1) if last_line_end + 1 < text_len else -1
+            continue
+        if pos + 2 < text_len and text[pos + 1] == "`" and text[pos + 2] == "`":
+            line_start = rfind("\n", 0, pos) + 1
+            line_end = find("\n", pos)
+            if line_end == -1:
+                line_end = text_len
+            last_line_end = line_end
+            lead_len = pos - line_start
+            if lead_len <= 3 and (lead_len == 0 or text[line_start:pos] == " " * lead_len):
+                tick_end = pos + 3
+                while tick_end < line_end and text[tick_end] == "`":
+                    tick_end += 1
+                tick_count = tick_end - pos
+                if fence_len == 0:
+                    fence_len = tick_count
+                    open_start = line_start
+                elif tick_count >= fence_len and not text[tick_end:line_end].strip():
+                    end_off = (
+                        line_end - 1
+                        if line_end > line_start and text[line_end - 1] == "\r"
+                        else line_end
+                    )
+                    ranges.append((open_start, end_off))
+                    fence_len = 0
+            pos = find("`", line_end + 1) if line_end < text_len else -1
+        else:
+            non_fence_hits += 1
+            if non_fence_hits > 512:
+                for match in _TRIPLE_BACKTICK_RE.finditer(text, pos + 1):
+                    m_pos = match.start()
+                    if m_pos <= last_line_end:
+                        continue
+                    line_start = rfind("\n", 0, m_pos) + 1
+                    line_end = find("\n", m_pos)
+                    if line_end == -1:
+                        line_end = text_len
+                    last_line_end = line_end
+                    lead_len = m_pos - line_start
+                    if lead_len <= 3 and (lead_len == 0 or text[line_start:m_pos] == " " * lead_len):
+                        tick_end = m_pos + 3
+                        while tick_end < line_end and text[tick_end] == "`":
+                            tick_end += 1
+                        tick_count = tick_end - m_pos
+                        if fence_len == 0:
+                            fence_len = tick_count
+                            open_start = line_start
+                        elif tick_count >= fence_len and not text[tick_end:line_end].strip():
+                            end_off = (
+                                line_end - 1
+                                if line_end > line_start and text[line_end - 1] == "\r"
+                                else line_end
+                            )
+                            ranges.append((open_start, end_off))
+                            fence_len = 0
+                break
+            pos = find("`", pos + 1)
     unclosed_offset: int | None = None
     if fence_len > 0:
         unclosed_offset = open_start
         ranges.append((open_start, text_len))
     return ranges, unclosed_offset
+
+
+def _has_conflict_or_uid_markers(text: str) -> tuple[bool, bool]:
+    """Single-char memchr prefilter returning (has_conflict_marker, has_uid_marker)."""
+    find = text.find
+    pos = find("<", 0)
+    hits = 0
+    has_conflict = False
+    has_uid = False
+    while pos != -1:
+        hits += 1
+        if hits > 256:
+            has_conflict = has_conflict or ("<<<<<<<" in text) or (">>>>>>>" in text)
+            has_uid = has_uid or (_UID_PREFILTER_RE.search(text, pos) is not None)
+            return has_conflict, has_uid
+        if not has_conflict and text.startswith("<<<<<<<", pos):
+            has_conflict = True
+        elif not has_uid and text.startswith("<!--", pos):
+            end = find("-->", pos + 4)
+            if end != -1 and "ledger-uid" in text[pos:end]:
+                has_uid = True
+        if has_conflict and has_uid:
+            return True, True
+        pos = find("<", pos + 1)
+    if not has_conflict:
+        pos = find(">", 0)
+        hits = 0
+        while pos != -1:
+            hits += 1
+            if hits > 256:
+                has_conflict = ">>>>>>>" in text
+                break
+            if text.startswith(">>>>>>>", pos):
+                has_conflict = True
+                break
+            pos = find(">", pos + 1)
+    return has_conflict, has_uid
+
+
+def _has_quad_hash(text: str, start: int) -> bool:
+    """Single-char memchr prefilter for '####' at or after start."""
+    find = text.find
+    text_len = len(text)
+    pos = find("#", start)
+    hits = 0
+    while pos != -1:
+        hits += 1
+        if hits > 1024:
+            return _SUBHEADING_PREFILTER_RE.search(text, pos) is not None
+        if text.startswith("####", pos):
+            return True
+        if pos + 1 >= text_len or text[pos + 1] != "#":
+            nxt = pos + 2
+        elif pos + 2 >= text_len or text[pos + 2] != "#":
+            nxt = pos + 3
+        else:
+            nxt = pos + 4
+        pos = find("#", nxt)
+    return False
 
 
 def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
@@ -961,9 +1109,12 @@ def scan_shard_headers(
     shard_text: str,
     cfg: LedgerConfig,
     valid_date_cache: dict[str, bool] | None = None,
+    *,
+    fmt: str | None = None,
+    meta_out: list[_ShardScanMeta] | None = None,
 ) -> list[tuple[int, str, str]]:
     """Fast-path scan returning (start_line_1based, iso_date, header_stripped) for a frozen shard."""
-    if ledger_format(cfg.live_ledger) in ("jsonl", "csv", "tsv"):
+    if (fmt if fmt is not None else ledger_format(cfg.live_ledger)) in ("jsonl", "csv", "tsv"):
         return [
             (rec.start_line, rec.iso_date, rec.raw_lines[0].rstrip("\r\n"))
             for rec in parse_shard_records(shard_text, cfg)
@@ -990,16 +1141,101 @@ def scan_shard_headers(
 
     marker = cfg.records_start_marker
     compiled_patterns = cfg.compiled_patterns
-    has_fences = "```" in shard_text
+    has_fences = "`" in shard_text and "```" in shard_text
     has_cr = "\r" in shard_text
+    if valid_date_cache is not None:
+        cache = valid_date_cache
+    else:
+        cache = _BOUNDED_ISO_DATE_CACHE
+        if len(cache) >= _BOUNDED_ISO_DATE_CACHE_LIMIT:
+            cache.clear()
+    nl_patterns = _compile_newline_record_pattern(cfg.record_date_patterns)
+    if nl_patterns is not None:
+        first_re, nl_re = nl_patterns
+        fenced_status: tuple[list[tuple[int, int]], int | None] = (
+            _compute_fenced_ranges_with_status(shard_text) if has_fences else ([], None)
+        )
+        fenced_ranges = fenced_status[0]
+        start_pos = (
+            _find_first_marker_after_offset(shard_text, marker, fenced_ranges)
+            if marker and marker in shard_text
+            else 0
+        )
+        nl_headers: list[tuple[int, str, str]] = []
+        header_offsets: list[int] = []
+        count_nl, text_len, prev_pos, cur_line = shard_text.count, len(shard_text), 0, 0
+        f_idx, n_fences = 0, len(fenced_ranges)
+        cache_get = cache.get
+        check_iso = is_valid_iso_date
+        hdr_append = nl_headers.append
+        off_append = header_offsets.append
+        if start_pos < text_len:
+            if start_pos == 0 or shard_text[start_pos - 1] != "\n":
+                m0 = first_re.match(shard_text, start_pos)
+                if m0 is not None:
+                    in_f, f_idx = _offset_in_fences(start_pos, fenced_ranges, f_idx)
+                    if not in_f:
+                        raw0 = m0.group(0)
+                        line0 = raw0[:-1] if has_cr and raw0.endswith("\r") else raw0
+                        iso0 = _match_record_date(line0, compiled_patterns, cache)
+                        if iso0 is not None:
+                            cur_line += count_nl("\n", prev_pos, start_pos)
+                            prev_pos = start_pos
+                            hdr_append((cur_line + 1, iso0, line0))
+                            off_append(start_pos)
+                iter_pos = start_pos
+            else:
+                iter_pos = start_pos - 1
+            for match in nl_re.finditer(shard_text, iter_pos):
+                m_start = match.start() + 1
+                if n_fences:
+                    while f_idx < n_fences and fenced_ranges[f_idx][1] < m_start:
+                        f_idx += 1
+                    if f_idx < n_fences and fenced_ranges[f_idx][0] <= m_start:
+                        continue
+                raw_ln = shard_text[m_start : match.end()]
+                line = raw_ln[:-1] if has_cr and raw_ln.endswith("\r") else raw_ln
+                nl_iso: str | None = None
+                last_idx = match.lastindex
+                if last_idx is not None:
+                    gv = match.group(last_idx)
+                    if gv is not None:
+                        is_valid = cache_get(gv)
+                        if is_valid is True:
+                            nl_iso = gv
+                        elif is_valid is None and len(gv) == 10 and gv[4] == "-" and gv[7] == "-":
+                            is_valid = check_iso(gv)
+                            if len(cache) < _BOUNDED_ISO_DATE_CACHE_LIMIT:
+                                cache[gv] = is_valid
+                            if is_valid:
+                                nl_iso = gv
+                if nl_iso is None:
+                    for grp in match.groups():
+                        if grp is not None and _ISO_DATE_EXACT_RE.match(grp):
+                            is_valid = cache_get(grp)
+                            if is_valid is None:
+                                is_valid = check_iso(grp)
+                                if len(cache) < _BOUNDED_ISO_DATE_CACHE_LIMIT:
+                                    cache[grp] = is_valid
+                            if is_valid:
+                                nl_iso = grp
+                            break
+                if nl_iso is None:
+                    nl_iso = _match_record_date(line, compiled_patterns, cache)
+                if nl_iso is not None:
+                    cur_line += count_nl("\n", prev_pos, m_start)
+                    prev_pos = m_start
+                    hdr_append((cur_line + 1, nl_iso, line))
+                    off_append(m_start)
+        if meta_out is not None:
+            meta_out.append(_ShardScanMeta(header_offsets, fenced_status, True, start_pos))
+        return nl_headers
     need_rstrip = any("$" in pat for pat in cfg.record_date_patterns)
     ml_pattern = (
         None
         if (has_cr and need_rstrip)
         else _compile_multiline_record_pattern(cfg.record_date_patterns)
     )
-    cache = valid_date_cache if valid_date_cache is not None else {}
-    fromisoformat = datetime.date.fromisoformat
 
     if ml_pattern is not None:
         fenced_ranges = _compute_fenced_ranges(shard_text) if has_fences else []
@@ -1054,12 +1290,9 @@ def scan_shard_headers(
             if candidate is not None:
                 is_valid = cache.get(candidate)
                 if is_valid is None:
-                    try:
-                        fromisoformat(candidate)
-                        is_valid = True
-                    except ValueError:
-                        is_valid = False
-                    cache[candidate] = is_valid
+                    is_valid = is_valid_iso_date(candidate)
+                    if len(cache) < _BOUNDED_ISO_DATE_CACHE_LIMIT:
+                        cache[candidate] = is_valid
                 if is_valid:
                     iso_date = candidate
             if iso_date is None:
@@ -1146,12 +1379,9 @@ def scan_shard_headers(
         if candidate is not None:
             is_valid = cache.get(candidate)
             if is_valid is None:
-                try:
-                    fromisoformat(candidate)
-                    is_valid = True
-                except ValueError:
-                    is_valid = False
-                cache[candidate] = is_valid
+                is_valid = is_valid_iso_date(candidate)
+                if len(cache) < _BOUNDED_ISO_DATE_CACHE_LIMIT:
+                    cache[candidate] = is_valid
             if is_valid:
                 iso_date = candidate
         if iso_date is None:
@@ -1494,6 +1724,11 @@ def check_markdown_contiguity(
     is_shard: bool = False,
     precomputed_headers: Sequence[tuple[int, str, str]] | None = None,
     precomputed_lines: Sequence[str] | None = None,
+    precomputed_fences: tuple[list[tuple[int, int]], int | None] | None = None,
+    precomputed_is_lf_crlf: bool | None = None,
+    precomputed_header_offsets: Sequence[int] | None = None,
+    precomputed_marker_after: int | None = None,
+    precomputed_has_subheading: bool | None = None,
 ) -> tuple[list[tuple[str, str]], dict[str, int]]:
     """Verify Markdown record contiguity, UID integrity, and structural non-interleaving.
 
@@ -1503,20 +1738,19 @@ def check_markdown_contiguity(
     issues: list[tuple[str, str]] = []
     seen_uids: dict[str, int] = {}
 
-    has_fences = "```" in text
-    fenced_ranges: list[tuple[int, int]] = []
-    if has_fences:
-        fenced_ranges, unclosed_offset = _compute_fenced_ranges_with_status(text)
-        if unclosed_offset is not None:
-            unclosed_line = text.count("\n", 0, unclosed_offset) + 1
-            issues.append(
-                (
-                    "broken_record_block",
-                    f"Line {unclosed_line}: unclosed fenced code block breaks record boundaries.",
-                )
-            )
+    fenced_status_cur: tuple[list[tuple[int, int]], int | None] = (
+        precomputed_fences
+        if precomputed_fences is not None
+        else (_compute_fenced_ranges_with_status(text) if ("`" in text and "```" in text) else ([], None))
+    )
+    fenced_ranges, unclosed_offset = fenced_status_cur
+    if unclosed_offset is not None:
+        unclosed_line = text.count("\n", 0, unclosed_offset) + 1
+        msg = f"Line {unclosed_line}: unclosed fenced code block breaks record boundaries."
+        issues.append(("broken_record_block", msg))
 
-    if "<<<<<<<" in text or ">>>>>>>" in text:
+    has_conflict, has_uid = _has_conflict_or_uid_markers(text)
+    if has_conflict:
         f_idx = 0
         for match in _CONFLICT_MARKER_RE.finditer(text):
             m_start = match.start()
@@ -1534,32 +1768,42 @@ def check_markdown_contiguity(
     sentinel_set = frozenset(cfg.preserved_sentinels)
     orphaned_uid_lines: set[int] = set()
     marker = cfg.records_start_marker
-    marker_after = (
-        _find_first_marker_after_offset(text, marker, fenced_ranges)
-        if (marker and marker in text)
-        else 0
-    )
+    if precomputed_marker_after is not None:
+        marker_after = precomputed_marker_after
+    else:
+        marker_after = (
+            _find_first_marker_after_offset(text, marker, fenced_ranges)
+            if (marker and marker in text)
+            else 0
+        )
 
     first_rec_offset: int | None = None
     first_rec_line_hint = 1
     if marker_after > 0:
         if precomputed_headers:
             first_hdr_ln = precomputed_headers[0][0]
-            marker_end_ln = text.count("\n", 0, marker_after) + 1
-            if marker_end_ln == first_hdr_ln:
+            if (
+                precomputed_header_offsets
+                and precomputed_header_offsets[0] == marker_after
+            ):
                 first_rec_offset = marker_after
                 first_rec_line_hint = first_hdr_ln
             else:
-                first_rec_offset = _scan_pre_record_orphans(
-                    text,
-                    cfg,
-                    marker_after,
-                    fenced_ranges,
-                    sentinel_set,
-                    orphaned_uid_lines,
-                    issues,
-                )
-                first_rec_line_hint = text.count("\n", 0, first_rec_offset) + 1
+                marker_end_ln = text.count("\n", 0, marker_after) + 1
+                if marker_end_ln == first_hdr_ln:
+                    first_rec_offset = marker_after
+                    first_rec_line_hint = first_hdr_ln
+                else:
+                    first_rec_offset = _scan_pre_record_orphans(
+                        text,
+                        cfg,
+                        marker_after,
+                        fenced_ranges,
+                        sentinel_set,
+                        orphaned_uid_lines,
+                        issues,
+                    )
+                    first_rec_line_hint = text.count("\n", 0, first_rec_offset) + 1
         else:
             first_rec_offset = _scan_pre_record_orphans(
                 text,
@@ -1576,7 +1820,11 @@ def check_markdown_contiguity(
     scan_start = first_rec_offset if first_rec_offset is not None else 0
     tokens: list[tuple[int, str, str, str]] = []  # (line_1based, kind, primary, secondary)
 
-    if "####" in text:
+    if (
+        precomputed_has_subheading
+        if precomputed_has_subheading is not None
+        else _has_quad_hash(text, scan_start)
+    ):
         f_idx = 0
         prev_pos = scan_start
         cur_ln = first_rec_line_hint
@@ -1589,7 +1837,7 @@ def check_markdown_contiguity(
                 prev_pos = m_start
                 tokens.append((cur_ln, "sub", m.group(1), m.group(2)))
 
-    if "**" in text:
+    if "*" in text and "**" in text:
         f_idx = 0
         prev_pos = scan_start
         cur_ln = first_rec_line_hint
@@ -1603,7 +1851,75 @@ def check_markdown_contiguity(
                 bk = m.group("boldkey1") or m.group("boldkey2") or ""
                 tokens.append((cur_ln, "bold", bk, ""))
 
-    if ":" in text:
+    if ":" in text and (
+        precomputed_is_lf_crlf if precomputed_is_lf_crlf is not None else _is_lf_or_crlf_only(text)
+    ):
+        had_prior_tokens = bool(tokens)
+        n_fences, f_idx = len(fenced_ranges), 0
+        text_len = len(text)
+        if scan_start < text_len:
+            first_line_tok: tuple[int, str] | None = None
+            if scan_start == 0 or text[scan_start - 1] != "\n":
+                le0 = text.find("\n", scan_start) if scan_start else 0
+                src0 = text if not scan_start else text[scan_start : (text_len if le0 == -1 else le0)]
+                pm0 = _PLAIN_LINE_RE.match(src0)
+                if pm0 is not None:
+                    in_f, f_idx = _offset_in_fences(scan_start, fenced_ranges, f_idx)
+                    if not in_f:
+                        first_line_tok = (scan_start, pm0.group(1))
+                iter_pos = scan_start
+            else:
+                iter_pos = scan_start - 1
+
+            need_materialize = True
+            if not had_prior_tokens and precomputed_header_offsets:
+                hdr_offs = precomputed_header_offsets
+                first_off, n_hdrs, r_idx, cur_rec_count = hdr_offs[0], len(hdr_offs), 0, 0
+                need_materialize = False
+                if first_line_tok is not None and scan_start >= first_off:
+                    while r_idx + 1 < n_hdrs and hdr_offs[r_idx + 1] <= scan_start:
+                        r_idx += 1
+                    if scan_start != hdr_offs[r_idx]:
+                        cur_rec_count = 1
+                f_idx_fast = f_idx
+                for pm_fast in _PLAIN_LINE_NL_FAST_RE.finditer(text, iter_pos):
+                    tok_off = pm_fast.start() + 1
+                    if n_fences:
+                        while f_idx_fast < n_fences and fenced_ranges[f_idx_fast][1] < tok_off:
+                            f_idx_fast += 1
+                        if f_idx_fast < n_fences and fenced_ranges[f_idx_fast][0] <= tok_off:
+                            continue
+                    if tok_off < first_off:
+                        continue
+                    while r_idx + 1 < n_hdrs and hdr_offs[r_idx + 1] <= tok_off:
+                        r_idx += 1
+                        cur_rec_count = 0
+                    if tok_off == hdr_offs[r_idx]:
+                        continue
+                    cur_rec_count += 1
+                    if cur_rec_count >= 2:
+                        need_materialize = True
+                        break
+
+            if need_materialize:
+                prev_pos, cur_ln, count_nl = scan_start, first_rec_line_hint, text.count
+                if first_line_tok is not None:
+                    tokens.append((cur_ln, "plain", first_line_tok[1], ""))
+                first_nl_match = _PLAIN_LINE_NL_FAST_RE.search(text, iter_pos)
+                if first_nl_match is not None:
+                    for pm_nl in _PLAIN_LINE_NL_RE.finditer(text, first_nl_match.start()):
+                        tok_off = pm_nl.start() + 1
+                        if n_fences:
+                            while f_idx < n_fences and fenced_ranges[f_idx][1] < tok_off:
+                                f_idx += 1
+                            if f_idx < n_fences and fenced_ranges[f_idx][0] <= tok_off:
+                                continue
+                        cur_ln += count_nl("\n", prev_pos, tok_off)
+                        prev_pos = tok_off
+                        tokens.append((cur_ln, "plain", pm_nl.group(1), ""))
+        if had_prior_tokens and len(tokens) > 1:
+            tokens.sort(key=lambda item: item[0])
+    elif ":" in text:
         lines_seq = precomputed_lines if precomputed_lines is not None else text.splitlines()
         start_idx = max(0, first_rec_line_hint - 1)
         had_prior_tokens = bool(tokens)
@@ -1646,7 +1962,6 @@ def check_markdown_contiguity(
             if had_prior_tokens and len(tokens) > 1:
                 tokens.sort(key=lambda item: item[0])
 
-    has_uid = "ledger-uid" in text
     if not tokens and not has_uid:
         return issues, seen_uids
 

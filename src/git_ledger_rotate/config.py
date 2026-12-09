@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import json
 import os
 import re
@@ -29,7 +30,42 @@ ENV_CONFIG_VAR = "GIT_LEDGER_ROTATE_CONFIG"
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DAYS_IN_MONTH: tuple[int, ...] = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 _BARE_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+@functools.lru_cache(maxsize=4096)
+def is_valid_iso_date(value: str) -> bool:
+    """Return True iff value is a valid Gregorian YYYY-MM-DD calendar date."""
+    if len(value) != 10 or value[4] != "-" or value[7] != "-":
+        return False
+    y_s = value[0:4]
+    m_s = value[5:7]
+    d_s = value[8:10]
+    if not (
+        y_s.isascii()
+        and y_s.isdigit()
+        and m_s.isascii()
+        and m_s.isdigit()
+        and d_s.isascii()
+        and d_s.isdigit()
+    ):
+        return False
+    month = int(m_s)
+    if month < 1 or month > 12:
+        return False
+    day = int(d_s)
+    if day < 1:
+        return False
+    year = int(y_s)
+    if year < 1:
+        return False
+    if day <= 28:
+        return True
+    max_day = _DAYS_IN_MONTH[month]
+    if month == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+        max_day = 29
+    return day <= max_day
 _KNOWN_CONFIG_KEYS = frozenset(
     {
         "live_ledger",
@@ -679,8 +715,173 @@ def _validate_manifest_date(raw_val: object, *, idx: int, field_name: str) -> st
     return raw_val
 
 
+def _is_canonical_rel_path(raw: str) -> bool:
+    """Return True iff raw is already a normalized POSIX relative path without traversal."""
+    if not raw or raw != raw.strip() or not raw.isprintable():
+        return False
+    if (
+        raw.startswith("/")
+        or raw.endswith("/")
+        or raw == "."
+        or raw.startswith("./")
+        or raw.endswith("/.")
+        or "\\" in raw
+        or "//" in raw
+        or ".." in raw
+        or "/./" in raw
+        or (len(raw) >= 2 and raw[1] == ":")
+    ):
+        return False
+    return True
+
+
+def _try_parse_canonical_manifest(text: str) -> tuple[FrozenShardEntry, ...] | None:
+    """Fast-path parser for canonical serialized ledger_frozen.toml manifests.
+
+    Returns None on any non-canonical syntax or validation issue so the caller falls
+    back to the general TOML parser with full diagnostics.
+    """
+    entries: list[FrozenShardEntry] = []
+    seen_schema = False
+    in_shard = False
+    path_v: str | None = None
+    first_v: str | None = None
+    last_v: str | None = None
+    records_v: int | None = None
+    lines_v: int | None = None
+    sha_v: str | None = None
+    frozen_v: str | None = None
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped[0] == "#":
+            continue
+        if stripped == "[[shards]]":
+            if not seen_schema:
+                return None
+            if in_shard:
+                if (
+                    path_v is None
+                    or first_v is None
+                    or last_v is None
+                    or records_v is None
+                    or lines_v is None
+                    or sha_v is None
+                    or frozen_v is None
+                ):
+                    return None
+                entries.append(
+                    FrozenShardEntry(
+                        path=path_v,
+                        first_date=first_v,
+                        last_date=last_v,
+                        records=records_v,
+                        lines=lines_v,
+                        sha256=sha_v,
+                        frozen_at=frozen_v,
+                    )
+                )
+            in_shard = True
+            path_v = first_v = last_v = sha_v = frozen_v = None
+            records_v = lines_v = None
+            continue
+
+        eq_idx = stripped.find("=")
+        if eq_idx == -1:
+            return None
+        key = stripped[:eq_idx].strip()
+        val_raw = stripped[eq_idx + 1 :].strip()
+
+        if not in_shard:
+            if key == "schema_version" and val_raw == "1" and not seen_schema:
+                seen_schema = True
+                continue
+            return None
+
+        if key in ("records", "lines"):
+            if not (val_raw and val_raw.isascii() and val_raw.isdigit()):
+                return None
+            if len(val_raw) > 1 and val_raw[0] == "0":
+                return None
+            int_val = int(val_raw)
+            if key == "records":
+                if records_v is not None:
+                    return None
+                records_v = int_val
+            else:
+                if lines_v is not None:
+                    return None
+                lines_v = int_val
+            continue
+
+        if (
+            len(val_raw) < 2
+            or val_raw[0] != '"'
+            or val_raw[-1] != '"'
+            or "\\" in val_raw
+            or val_raw.find('"', 1) != len(val_raw) - 1
+        ):
+            return None
+        sval = val_raw[1:-1]
+
+        if key == "path":
+            if path_v is not None or not _is_canonical_rel_path(sval):
+                return None
+            path_v = sval
+        elif key == "first_date":
+            if first_v is not None or not is_valid_iso_date(sval):
+                return None
+            first_v = sval
+        elif key == "last_date":
+            if last_v is not None or not is_valid_iso_date(sval):
+                return None
+            last_v = sval
+        elif key == "sha256":
+            if sha_v is not None or len(sval) != 64 or _SHA256_RE.match(sval) is None:
+                return None
+            sha_v = sval
+        elif key == "frozen_at":
+            if frozen_v is not None or not sval.isprintable():
+                return None
+            f_stripped = sval.strip()
+            if not f_stripped:
+                return None
+            frozen_v = f_stripped
+        else:
+            return None
+
+    if not seen_schema:
+        return None
+    if in_shard:
+        if (
+            path_v is None
+            or first_v is None
+            or last_v is None
+            or records_v is None
+            or lines_v is None
+            or sha_v is None
+            or frozen_v is None
+        ):
+            return None
+        entries.append(
+            FrozenShardEntry(
+                path=path_v,
+                first_date=first_v,
+                last_date=last_v,
+                records=records_v,
+                lines=lines_v,
+                sha256=sha_v,
+                frozen_at=frozen_v,
+            )
+        )
+    return tuple(entries)
+
+
 def parse_frozen_manifest(text: str) -> tuple[FrozenShardEntry, ...]:
     """Parse and validate a ledger_frozen.toml manifest."""
+    fast_entries = _try_parse_canonical_manifest(text)
+    if fast_entries is not None:
+        return fast_entries
     data = parse_toml(text)
     schema_version = data.get("schema_version")
     if type(schema_version) is not int or schema_version != 1:
