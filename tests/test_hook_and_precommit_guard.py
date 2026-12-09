@@ -17,14 +17,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 GUARD_SCRIPT = REPO_ROOT / "hooks" / "ledger_guard.py"
 
 
-def _git(repo: Path, *args: str) -> None:
+def _git(repo: Path, *args: str, check: bool = True) -> None:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         check=False,
     )
-    if proc.returncode != 0:
+    if check and proc.returncode != 0:
         raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
 
 
@@ -337,15 +337,13 @@ class HookAndPrecommitGuardTests(unittest.TestCase):
                 "tool_input": {"command": "git merge feat/unsafe-old"},
             }
 
-            # Default enforce_pre_merge_anchor_check=False allows both harnesses.
+            # Explicit opt-out enforce_pre_merge_anchor_check=False allows both harnesses.
             self.assertEqual(decide_hook(ag_unsafe), {"decision": "allow"})
             self.assertEqual(decide_hook(cc_unsafe), {})
 
-            # Enable opt-in pre-merge anchor guard.
-            cfg_file.write_text(
-                json.dumps({"max_live_lines": 200, "enforce_pre_merge_anchor_check": True}),
-                encoding="utf-8",
-            )
+            # Default config (omitting enforce_pre_merge_anchor_check) enforces pre-merge anchor guard.
+            self.assertTrue(LedgerConfig().enforce_pre_merge_anchor_check)
+            cfg_file.write_text(json.dumps({"max_live_lines": 200}), encoding="utf-8")
 
             ag_deny = decide_hook(ag_unsafe)
             self.assertEqual(ag_deny["decision"], "deny")
@@ -711,6 +709,293 @@ class HookAndPrecommitGuardTests(unittest.TestCase):
             self.assertEqual(res_hi.get("decision"), "allow")
             self.assertIn("ledger.live_line_cap_advisory", err_hi.getvalue())
             self.assertIn("92%", err_hi.getvalue())
+
+    def test_default_on_anchor_guard_git_pull_and_gh_pr_merge_all_variants(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-pull-gh-") as tmp_dir:
+            base = Path(tmp_dir)
+            origin = base / "origin.git"
+            repo = base / "repo"
+            wt_unsafe = base / "wt-unsafe"
+            wt_safe = base / "wt-safe"
+            origin.mkdir()
+            repo.mkdir()
+
+            _git(origin, "init", "--bare", "-b", "main")
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Ledger Test")
+            _git(repo, "config", "user.email", "ledger-test@example.invalid")
+            _git(repo, "remote", "add", "origin", str(origin))
+
+            # Omit enforce_pre_merge_anchor_check from config to verify default-on enforcement.
+            (repo / ".agents").mkdir()
+            (repo / ".agents" / "ledger-rotate.json").write_text(
+                json.dumps({"max_live_lines": 200}),
+                encoding="utf-8",
+            )
+            cfg = LedgerConfig(max_live_lines=200)
+            live = repo / cfg.live_ledger
+            live.parent.mkdir(parents=True)
+            live.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Day 1\n- Body 1.\n\n"
+                "### 2026-01-02 - Day 2\n- Body 2.\n\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Base ledger")
+            _git(repo, "push", "-u", "origin", "main")
+
+            # Fork unsafe branch before rotation and push it to origin.
+            _git(repo, "checkout", "-b", "feat/unsafe-old")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-03 - Unsafe Side\n- Side.\n\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Unsafe side commit")
+            _git(repo, "push", "origin", "feat/unsafe-old")
+            unsafe_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            # Advance main and rotate past Day 2.
+            _git(repo, "checkout", "main")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-03 - Main Entry\n- Main.\n\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Main commit")
+            rotate_ledger(repo, cfg, through="2026-01-02", today="2026-01-10")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "Rotate through Day 2")
+            _git(repo, "push", "origin", "main")
+
+            # Fork safe branch AFTER rotation and push it to origin.
+            _git(repo, "checkout", "-b", "feat/safe-new")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-04 - Safe Side\n- Safe.\n\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Safe side commit")
+            _git(repo, "push", "origin", "feat/safe-new")
+            safe_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+
+            _git(repo, "checkout", "main")
+            live.write_text(
+                live.read_text(encoding="utf-8") + "### 2026-01-04 - Safe Main\n- Main.\n\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Safe main commit")
+            _git(repo, "fetch", "origin")
+
+            # Populate local PR refs mimicking GitHub PR fetches (PR #42 unsafe, PR #99 safe).
+            _git(repo, "update-ref", "refs/pull/42/head", unsafe_sha)
+            _git(repo, "update-ref", "refs/pull/99/head", safe_sha)
+
+            def run_ag(cmd: str, cwd: Path = repo) -> dict[str, object]:
+                return decide_hook(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "cwd": str(cwd),
+                        "toolCall": {"name": "run_command", "arguments": {"CommandLine": cmd}},
+                    }
+                )
+
+            def run_cc(cmd: str, cwd: Path = repo) -> dict[str, object]:
+                return decide_hook(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(cwd),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": cmd},
+                    }
+                )
+
+            def run_gem(cmd: str, cwd: Path = repo) -> dict[str, object]:
+                return decide_hook(
+                    {
+                        "hook_event_name": "BeforeTool",
+                        "cwd": str(cwd),
+                        "tool_name": "run_shell_command",
+                        "tool_input": {"command": cmd},
+                    }
+                )
+
+            # 1. Unsafe git pull flag variants must all be denied by default across all 3 harnesses.
+            unsafe_pull_cmds = (
+                "git pull origin feat/unsafe-old",
+                "git pull --rebase origin feat/unsafe-old",
+                "git pull -r --autostash origin feat/unsafe-old",
+                "git pull --rebase=merges origin feat/unsafe-old",
+                "git pull --no-ff --no-edit origin feat/unsafe-old",
+                "git pull --ff-only origin feat/unsafe-old",
+                "git pull -s ort -X union --depth 1 --jobs 4 origin feat/unsafe-old",
+                "git pull origin refs/heads/feat/unsafe-old:refs/heads/tmp-sync",
+                f"git -C {repo} pull origin feat/unsafe-old",
+                "git pull . feat/unsafe-old",
+            )
+            for cmd in unsafe_pull_cmds:
+                with self.subTest(kind="unsafe_pull", cmd=cmd):
+                    ag_res = run_ag(cmd)
+                    self.assertEqual(ag_res.get("decision"), "deny")
+                    self.assertEqual(ag_res.get("rule_id"), "ledger.pre_merge_anchor_missing")
+
+                    cc_res = run_cc(cmd)
+                    cc_out = cc_res["hookSpecificOutput"]
+                    assert isinstance(cc_out, dict)
+                    self.assertEqual(cc_out["permissionDecision"], "deny")
+                    self.assertIn("ledger.pre_merge_anchor_missing", cc_out["permissionDecisionReason"])
+
+                    gem_res = run_gem(cmd)
+                    self.assertEqual(gem_res.get("decision"), "deny")
+                    self.assertIn("ledger.pre_merge_anchor_missing", str(gem_res.get("reason", "")))
+
+            # Bare `git pull` and `git pull origin` when upstream tracks an unsafe remote branch.
+            _git(repo, "branch", "--set-upstream-to=origin/feat/unsafe-old", "main")
+            try:
+                for bare_cmd in ("git pull", "git pull --rebase", "git pull --no-edit"):
+                    with self.subTest(kind="bare_pull_unsafe", cmd=bare_cmd):
+                        self.assertEqual(run_ag(bare_cmd).get("decision"), "deny")
+                        self.assertEqual(run_gem(bare_cmd).get("decision"), "deny")
+            finally:
+                _git(repo, "branch", "--set-upstream-to=origin/main", "main")
+
+            # Safe git pull variants must be allowed.
+            safe_pull_cmds = (
+                "git pull origin feat/safe-new",
+                "git pull --rebase origin feat/safe-new",
+                "git pull --help",
+                f"git pull --no-commit origin feat/unsafe-old && git checkout HEAD -- {cfg.live_ledger}",
+                (
+                    "git pull --no-commit origin feat/unsafe-old && "
+                    f"git restore --source HEAD -- {cfg.live_ledger}"
+                ),
+            )
+            for cmd in safe_pull_cmds:
+                with self.subTest(kind="safe_pull", cmd=cmd):
+                    self.assertEqual(run_ag(cmd), {"decision": "allow"})
+                    self.assertEqual(run_cc(cmd), {})
+                    self.assertEqual(run_gem(cmd), {})
+
+            # 2. Unsafe gh pr merge flag variants must all be denied by default across all 3 harnesses.
+            unsafe_gh_cmds = (
+                "gh pr merge feat/unsafe-old",
+                "gh pr merge --squash --delete-branch feat/unsafe-old",
+                "gh pr merge -r -d --admin feat/unsafe-old",
+                'gh pr merge -m -t "Merge feature" -b "Body text" -R owner/repo feat/unsafe-old',
+                "gh pr merge 42",
+                "gh pr merge '#42' --squash --auto",
+                "gh pr merge https://github.com/org/repo/pull/42 --rebase",
+                "gh pr merge 777 --squash",
+            )
+            for cmd in unsafe_gh_cmds:
+                with self.subTest(kind="unsafe_gh_pr_merge", cmd=cmd):
+                    ag_res = run_ag(cmd)
+                    self.assertEqual(ag_res.get("decision"), "deny")
+                    self.assertEqual(ag_res.get("rule_id"), "ledger.pre_merge_anchor_missing")
+
+                    cc_res = run_cc(cmd)
+                    cc_out = cc_res["hookSpecificOutput"]
+                    assert isinstance(cc_out, dict)
+                    self.assertEqual(cc_out["permissionDecision"], "deny")
+
+                    gem_res = run_gem(cmd)
+                    self.assertEqual(gem_res.get("decision"), "deny")
+
+            # Safe gh pr merge and non-merge gh commands must be allowed.
+            safe_gh_cmds = (
+                "gh pr merge feat/safe-new",
+                "gh pr merge 99 --squash",
+                "gh pr merge https://github.com/org/repo/pull/99 --merge",
+                "gh pr merge --disable-auto 42",
+                "gh pr merge --help",
+                "gh pr view 42 --json mergeable",
+                "gh pr list --state merged",
+            )
+            for cmd in safe_gh_cmds:
+                with self.subTest(kind="safe_gh", cmd=cmd):
+                    self.assertEqual(run_ag(cmd), {"decision": "allow"})
+                    self.assertEqual(run_cc(cmd), {})
+                    self.assertEqual(run_gem(cmd), {})
+
+            # 3. Bare `gh pr merge` run from inside linked worktrees on unsafe vs safe branches.
+            _git(repo, "worktree", "add", str(wt_unsafe), "feat/unsafe-old")
+            _git(repo, "worktree", "add", str(wt_safe), "feat/safe-new")
+            try:
+                self.assertEqual(
+                    run_ag("gh pr merge --squash --delete-branch", cwd=wt_unsafe).get("decision"),
+                    "deny",
+                )
+                self.assertEqual(run_ag("gh pr merge", cwd=wt_unsafe).get("decision"), "deny")
+                self.assertEqual(
+                    run_ag("gh pr merge --squash --delete-branch", cwd=wt_safe),
+                    {"decision": "allow"},
+                )
+                self.assertEqual(run_ag("gh pr merge", cwd=wt_safe), {"decision": "allow"})
+            finally:
+                _git(repo, "worktree", "remove", "--force", str(wt_unsafe), check=False)
+                _git(repo, "worktree", "remove", "--force", str(wt_safe), check=False)
+
+            # 4. End-to-end hooks/ledger_guard.py subprocess denies git pull & gh pr merge,
+            #    while staying zero-import on benign `gh pr view`.
+            for guarded_cmd in (
+                "git pull --rebase origin feat/unsafe-old",
+                "gh pr merge --squash feat/unsafe-old",
+            ):
+                proc = subprocess.run(
+                    [sys.executable, str(GUARD_SCRIPT)],
+                    input=json.dumps(
+                        {
+                            "hook_event_name": "BeforeTool",
+                            "cwd": str(repo),
+                            "tool_name": "run_shell_command",
+                            "tool_input": {"command": guarded_cmd},
+                        }
+                    ),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+                out = json.loads(proc.stdout)
+                self.assertEqual(out["decision"], "deny", f"Expected guard script deny for {guarded_cmd}")
+
+            # Verify benign gh pr view stays zero-import in hooks/ledger_guard.py.
+            probe_payload = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr view 42"},
+            }
+            probe_code = (
+                "import importlib.util, io, json, sys\n"
+                f"spec = importlib.util.spec_from_file_location('lg_probe2', {str(GUARD_SCRIPT)!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                f"sys.stdin = io.StringIO({json.dumps(json.dumps(probe_payload))!r})\n"
+                "sys.stdout = io.StringIO()\n"
+                "assert mod.main([]) == 0\n"
+                "imported = sorted(k for k in sys.modules if k.startswith('git_ledger_rotate'))\n"
+                "sys.__stdout__.write(json.dumps(imported))\n"
+            )
+            probe_proc = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
+            self.assertEqual(json.loads(probe_proc.stdout), [])
 
 
 if __name__ == "__main__":

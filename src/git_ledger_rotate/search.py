@@ -17,6 +17,7 @@ from git_ledger_rotate.config import (
 from git_ledger_rotate.parser import (
     DatedRecord,
     _is_lf_or_crlf_only,
+    ledger_format,
     parse_ledger,
     parse_shard_records,
     scan_shard_headers,
@@ -197,6 +198,8 @@ def _scan_literal_fast(
     Returns True if handled, False to fall back to full record parsing.
     """
     if "\r" in pattern or "\n" in pattern:
+        return False
+    if ledger_format(cfg.live_ledger) in ("csv", "tsv"):
         return False
     if is_shard and not cfg.records_start_marker and text.startswith("# Frozen Ledger Shard: "):
         return False

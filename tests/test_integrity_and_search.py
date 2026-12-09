@@ -17,7 +17,12 @@ from git_ledger_rotate.config import (
     LedgerError,
     serialize_frozen_manifest,
 )
-from git_ledger_rotate.parser import parse_shard_records
+from git_ledger_rotate.parser import (
+    format_uid_marker,
+    parse_shard_records,
+    stamp_ledger_uids,
+    stamp_record_uid,
+)
 from git_ledger_rotate.search import search_ledgers
 from git_ledger_rotate.verify import verify_repository
 
@@ -591,6 +596,401 @@ class IntegrityAndSearchTests(unittest.TestCase):
                 search_ledgers(root, cfg, pattern="cache")
             self.assertEqual(bad_m_ctx.exception.exit_code, 2)
             self.assertEqual(bad_m_ctx.exception.rule_id, "ledger.invalid_manifest")
+
+    def test_verify_and_search_non_markdown_jsonl_and_csv_shards(self) -> None:
+        # 1. JSONL shard validation: detects Markdown header contamination, malformed JSON, unlisted shard,
+        #    and supports chronological search across shards + live.
+        with tempfile.TemporaryDirectory(prefix="glr-vjsonl-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="logs/events.jsonl",
+                archive_dir="logs",
+                archive_prefix="events",
+                frozen_manifest="logs/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                '{"date": "2026-01-05", "msg": "redis cache warm"}\n'
+                '{"date": "2026-02-10", "msg": "redis cache miss"}\n',
+                encoding="utf-8",
+            )
+            rot = rotate_ledger(root, cfg, month="2026-01", today="2026-03-01")
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+            # Search across frozen JSONL shard + live JSONL ledger.
+            srep = search_ledgers(root, cfg, pattern="redis")
+            self.assertEqual(len(srep.matches), 2)
+            self.assertEqual([m.file for m in srep.matches], [rot.shard_path, cfg.live_ledger])
+
+            # Unlisted .jsonl shard on disk detected.
+            rogue = root / "logs/events_2025-12.jsonl"
+            rogue.write_text('{"date": "2025-12-01"}\n', encoding="utf-8")
+            rep_unlisted = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "unlisted_shard" for i in rep_unlisted.issues))
+            rogue.unlink()
+
+            # Injecting Markdown header into a sealed JSONL shard fails format validation.
+            shard_file = root / rot.shard_path
+            bad_shard_bytes = (
+                "# Frozen Ledger Shard: events [2026-01-05 .. 2026-01-05]\n"
+                '{"date": "2026-01-05", "msg": "redis cache warm"}\n'
+            ).encode("utf-8")
+            shard_file.write_bytes(bad_shard_bytes)
+            (root / cfg.frozen_manifest).write_text(
+                serialize_frozen_manifest(
+                    [
+                        FrozenShardEntry(
+                            path=rot.shard_path,
+                            first_date="2026-01-05",
+                            last_date="2026-01-05",
+                            records=1,
+                            lines=2,
+                            sha256=hashlib.sha256(bad_shard_bytes).hexdigest(),
+                            frozen_at="2026-03-01T00:00:00Z",
+                        )
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            rep_bad = verify_repository(root, cfg)
+            self.assertFalse(rep_bad.ok)
+            self.assertTrue(any(i.code == "invalid_shard_format" for i in rep_bad.issues))
+
+            # Malformed JSON in live ledger fails verify and refuses rotate.
+            live_path.write_text('{"date": "2026-02-10", broken json\n', encoding="utf-8")
+            rep_bad_live = verify_repository(root, cfg)
+            self.assertTrue(
+                any(
+                    i.code == "invalid_shard_format" and i.path == cfg.live_ledger
+                    for i in rep_bad_live.issues
+                )
+            )
+            with self.assertRaises(LedgerError) as rot_bad_ctx:
+                rotate_ledger(root, cfg, through="2026-02-10", today="2026-03-01")
+            self.assertEqual(rot_bad_ctx.exception.rule_id, "ledger.invalid_shard_format")
+
+        # 2. CSV shard validation: detects inconsistent column widths and supports chronological search.
+        with tempfile.TemporaryDirectory(prefix="glr-vcsv-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="metrics/runs.csv",
+                archive_dir="metrics",
+                archive_prefix="runs",
+                frozen_manifest="metrics/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                "date,component,note\n"
+                "2026-01-01,auth,alpha token\n"
+                "2026-01-02,queue,beta token\n",
+                encoding="utf-8",
+            )
+            rot = rotate_ledger(root, cfg, through="2026-01-01", today="2026-01-10")
+            self.assertTrue(verify_repository(root, cfg).ok)
+            srep = search_ledgers(root, cfg, pattern="token")
+            self.assertEqual([m.file for m in srep.matches], [rot.shard_path, cfg.live_ledger])
+
+            # Mismatched column count in CSV shard fails format verification.
+            shard_file = root / rot.shard_path
+            bad_csv = b"date,component,note\n2026-01-01,auth,extra,column\n"
+            shard_file.write_bytes(bad_csv)
+            (root / cfg.frozen_manifest).write_text(
+                serialize_frozen_manifest(
+                    [
+                        FrozenShardEntry(
+                            path=rot.shard_path,
+                            first_date="2026-01-01",
+                            last_date="2026-01-01",
+                            records=1,
+                            lines=2,
+                            sha256=hashlib.sha256(bad_csv).hexdigest(),
+                            frozen_at="2026-01-10T00:00:00Z",
+                        )
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            rep_csv = verify_repository(root, cfg)
+            self.assertFalse(rep_csv.ok)
+            self.assertTrue(any(i.code == "invalid_shard_format" for i in rep_csv.issues))
+
+    def test_multiline_union_merge_interleaving_detection_without_uids(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-interleave-plain-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+
+            # 1. Valid multi-line Markdown record with structured bold fields, nested sub-bullets,
+            #    and fenced example duplicates must pass cleanly.
+            clean_ledger = (
+                "# Decisions\n"
+                "<!-- ledger:records -->\n"
+                "<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Clean Record A\n"
+                "- **Owner:** Alice\n"
+                "- **Status:** Accepted\n"
+                "- **Services:**\n"
+                "  - **Name:** auth\n"
+                "  - **Name:** billing\n"
+                "#### Context\n"
+                "```markdown\n"
+                "- **Owner:** Example1\n"
+                "- **Owner:** Example2\n"
+                "<<<<<<< HEAD\n"
+                "```\n\n"
+                "### 2026-01-02 - Clean Record B\n"
+                "- **Owner:** Bob\n"
+                "- **Status:** Accepted\n"
+                "#### Context\n"
+                "Separate record context.\n"
+            )
+            live_path.write_text(clean_ledger, encoding="utf-8")
+            rep_clean = verify_repository(root, cfg)
+            self.assertTrue(rep_clean.ok, rep_clean.format_text())
+
+            # 2. Duplicate bold metadata field (classic union-merge interleaving on shared Status line).
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Decision A\n"
+                "- **Owner:** Alice\n"
+                "### 2026-01-05 - Decision B\n"
+                "- **Owner:** Bob\n"
+                "- **Status:** Accepted\n"
+                "- **Rationale:** Scale ingestion workers.\n"
+                "- **Rationale:** Add circuit breaker.\n",
+                encoding="utf-8",
+            )
+            rep_dup_bold = verify_repository(root, cfg)
+            self.assertFalse(rep_dup_bold.ok)
+            self.assertTrue(any(i.code == "interleaved_record" for i in rep_dup_bold.issues))
+            with self.assertRaises(LedgerError) as rot_err:
+                rotate_ledger(root, cfg, through="2026-01-05", today="2026-01-10")
+            self.assertEqual(rot_err.exception.rule_id, "ledger.interleaved_record")
+
+            # 3. Duplicate singleton plain field, duplicate custom field pair, and duplicate subheading.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Plain Singleton Interleave\n"
+                "- Status: Draft\n"
+                "- Status: Accepted\n\n"
+                "### 2026-01-06 - Custom Pair Interleave\n"
+                "- AlphaMetric: 10\n"
+                "- BetaMetric: 20\n"
+                "- AlphaMetric: 30\n"
+                "- BetaMetric: 40\n\n"
+                "### 2026-01-07 - Duplicate Subheading\n"
+                "#### Rationale\n"
+                "Reason A.\n"
+                "#### Rationale\n"
+                "Reason B.\n",
+                encoding="utf-8",
+            )
+            rep_struct = verify_repository(root, cfg)
+            interleaved = [i for i in rep_struct.issues if i.code == "interleaved_record"]
+            self.assertEqual(len(interleaved), 3)
+
+            # 4. Orphaned body line between records_start_marker and first dated record.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "- **Rationale:** Orphaned body line detached from header.\n"
+                "### 2026-01-05 - Valid Record\n"
+                "- **Owner:** Alice\n",
+                encoding="utf-8",
+            )
+            rep_orphan = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "orphaned_record_line" for i in rep_orphan.issues))
+
+            # 5. Unclosed fenced code block and unresolved conflict markers.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Broken Block\n"
+                "<<<<<<< HEAD\n"
+                "- **Owner:** Alice\n"
+                "=======\n"
+                "- **Owner:** Bob\n"
+                ">>>>>>> feat/other\n"
+                "```markdown\n"
+                "- Unclosed fence swallows everything\n",
+                encoding="utf-8",
+            )
+            rep_broken = verify_repository(root, cfg)
+            broken = [i for i in rep_broken.issues if i.code == "broken_record_block"]
+            self.assertGreaterEqual(len(broken), 2)
+
+        # 6. Empirical real Git merge=union multi-line interleaving caught automatically by verify.
+        with tempfile.TemporaryDirectory(prefix="glr-git-interleave-") as tmp_dir:
+            repo = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Ledger Test")
+            _git(repo, "config", "user.email", "ledger-test@example.invalid")
+            (repo / ".gitattributes").write_text(f"{cfg.live_ledger} merge=union\n", encoding="utf-8")
+            live = repo / cfg.live_ledger
+            live.parent.mkdir(parents=True)
+            base_doc = (
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Baseline\n"
+                "- **Owner:** Core\n"
+                "- **Status:** Accepted\n\n"
+            )
+            live.write_text(base_doc, encoding="utf-8")
+            _git(repo, "add", ".gitattributes", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Base")
+
+            _git(repo, "checkout", "-b", "feat/branch-b")
+            live.write_text(
+                base_doc
+                + "### 2026-01-05 - Branch B Decision\n"
+                + "- **Owner:** Bob\n"
+                + "- **Status:** Accepted\n"
+                + "- **Rationale:** Branch B rationale.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Branch B append")
+
+            _git(repo, "checkout", "main")
+            live.write_text(
+                base_doc
+                + "### 2026-01-05 - Branch A Decision\n"
+                + "- **Owner:** Alice\n"
+                + "- **Status:** Accepted\n"
+                + "- **Rationale:** Branch A rationale.\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", cfg.live_ledger)
+            _git(repo, "commit", "-m", "Main append")
+
+            _git(repo, "merge", "--no-edit", "feat/branch-b")
+            # Git merge=union aligns on shared "- **Status:** Accepted" and interleaves A & B.
+            merged_text = live.read_text(encoding="utf-8")
+            if merged_text.count("- **Status:** Accepted") == 2:
+                # Confirmed union-merge anchor collision interleaved the two records.
+                rep_merged = verify_repository(repo, cfg)
+                self.assertFalse(rep_merged.ok)
+                self.assertTrue(any(i.code == "interleaved_record" for i in rep_merged.issues))
+
+    def test_uid_stamping_contiguity_and_split_trailer_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-uids-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+
+            # 1. stamp_record_uid and stamp_ledger_uids are clean, idempotent, and pass verify/rotate.
+            rec_a = "### 2026-01-01 - Entry A\n- Body A.\n\n"
+            stamped_a = stamp_record_uid(rec_a, uid="uid-a1")
+            self.assertIn(format_uid_marker("uid-a1"), stamped_a)
+            self.assertEqual(stamp_record_uid(stamped_a, uid="uid-other"), stamped_a)
+
+            raw_ledger = (
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Old Plain Record\n- No UID yet.\n\n"
+                "### 2026-01-02 - Stamped Record 1\n- Detail 1.\n"
+                "<!-- ledger-uid: rec-001 -->\n\n"
+                "### 2026-01-03 - Stamped Record 2\n- Detail 2.\n"
+                "<!-- ledger-uid: rec-002 -->\n\n"
+            )
+            # Partial adoption (mix of unstamped + stamped records) passes cleanly.
+            live_path.write_text(raw_ledger, encoding="utf-8")
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+            # stamp_ledger_uids stamps only the unstamped record and preserves existing UIDs.
+            fully_stamped = stamp_ledger_uids(raw_ledger, cfg)
+            self.assertEqual(stamp_ledger_uids(fully_stamped, cfg), fully_stamped)
+            self.assertIn("<!-- ledger-uid: rec-001 -->", fully_stamped)
+            self.assertIn("<!-- ledger-uid: rec-002 -->", fully_stamped)
+            live_path.write_text(fully_stamped, encoding="utf-8")
+
+            rot = rotate_ledger(root, cfg, through="2026-01-02", today="2026-01-10")
+            self.assertEqual(rot.moved_records, 2)
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+            # 2. Resurrecting a sealed UID in live ledger is caught even if header text changed.
+            live_path.write_text(
+                live_path.read_text(encoding="utf-8")
+                + "### 2026-01-04 - Different Header Reusing Sealed UID\n"
+                + "- Replayed body.\n"
+                + "<!-- ledger-uid: rec-001 -->\n",
+                encoding="utf-8",
+            )
+            rep_res_uid = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "resurrected_sealed_record" for i in rep_res_uid.issues))
+
+            # 3. Multiple distinct UIDs inside one record (interleaved union merge).
+            (root / cfg.frozen_manifest).unlink()
+            (root / rot.shard_path).unlink()
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Mixed UIDs\n"
+                "- Line from A.\n"
+                "<!-- ledger-uid: rec-a -->\n"
+                "- Line from B.\n"
+                "<!-- ledger-uid: rec-b -->\n",
+                encoding="utf-8",
+            )
+            rep_mixed = verify_repository(root, cfg)
+            mixed_msgs = [i.message for i in rep_mixed.issues if i.code == "interleaved_record"]
+            self.assertTrue(any("mixes multiple interleaved" in m for m in mixed_msgs))
+            self.assertTrue(any("split UID trailer" in m for m in mixed_msgs))
+
+            # 4. Split UID trailer: non-blank line trailing after closing UID trailer.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Split Trailer\n"
+                "- First line.\n"
+                "<!-- ledger-uid: rec-split -->\n"
+                "- Trailing orphaned line after closing trailer.\n",
+                encoding="utf-8",
+            )
+            rep_split = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "interleaved_record" for i in rep_split.issues))
+
+            # 5. Same UID split/duplicated across two separate records.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Record 1\n- Body 1.\n<!-- ledger-uid: rec-dup -->\n\n"
+                "### 2026-01-06 - Record 2\n- Body 2.\n<!-- ledger-uid: rec-dup -->\n",
+                encoding="utf-8",
+            )
+            rep_dup_uid = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "interleaved_record" for i in rep_dup_uid.issues))
+
+            # 6. Orphaned UID marker in pre_record_lines.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "<!-- ledger-uid: rec-orphan -->\n"
+                "### 2026-01-05 - Record 1\n- Body 1.\n",
+                encoding="utf-8",
+            )
+            rep_orph_uid = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "orphaned_record_line" for i in rep_orph_uid.issues))
+
+            # 7. Paired ledger-uid-start / ledger-uid-end: valid passes, unmatched fails.
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Paired Valid\n"
+                "<!-- ledger-uid-start: rec-pair -->\n"
+                "- Body line.\n"
+                "<!-- ledger-uid-end: rec-pair -->\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-05 - Paired Broken\n"
+                "<!-- ledger-uid-start: rec-pair -->\n"
+                "- Body line.\n",
+                encoding="utf-8",
+            )
+            rep_unmatched = verify_repository(root, cfg)
+            self.assertTrue(any(i.code == "interleaved_record" for i in rep_unmatched.issues))
 
 
 if __name__ == "__main__":

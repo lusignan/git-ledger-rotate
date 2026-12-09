@@ -4,7 +4,7 @@
 
 # Git Ledger Rotate
 
-Rotating append-only Markdown decision or experiment ledgers configured with `.gitattributes` `merge=union` silently resurrects archived records whenever an open agent worktree or unmerged branch merges back into `main`. **`git-ledger-rotate`** is a zero-dependency Python 3.9+ stdlib CLI, `pre-commit` verifier, and `PreToolUse` / `BeforeTool` guard that preserves `<merge-base(HEAD, B)>` anchor records across active worktrees and branches, rotates via atomic 3-file swaps, and seals frozen shards under SHA-256 manifests at **`3.04 ms` hook p50** and **`0` LLM tokens**.
+Rotating append-only Markdown decision or experiment ledgers configured with `.gitattributes` `merge=union` silently resurrects archived records whenever an open agent worktree or unmerged branch merges back into `main`. **`git-ledger-rotate`** is a zero-dependency Python 3.9+ stdlib CLI, `pre-commit` verifier, and `PreToolUse` / `BeforeTool` guard that preserves `<merge-base(HEAD, B)>` anchor records across active worktrees and branches, rotates via atomic 3-file swaps, and seals frozen shards under SHA-256 manifests at **`0.649 ms` hook p50** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/git-ledger-rotate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/git-ledger-rotate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -23,15 +23,15 @@ Rotating append-only Markdown decision or experiment ledgers configured with `.g
 
 ## Benchmarks & Runtime Overhead
 
-Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines + 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` (`25` unit tests / `24` subtests, `5,057` `src/` LOC, `mypy --strict` across `10` modules, **`0` LLM tokens**):
+Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines + 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` (`32` unit tests, `6,934` `src/` LOC, `mypy --strict` across `10` modules, **`0` LLM tokens**):
 
 | Operation | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
 |---|---:|---:|---:|---:|---:|
-| `parse_ledger` (10k lines) | 25 | 11.077 | 35.159 | 126.803 | 155.464 |
-| `plan_rotation` (10k lines) | 25 | 9.257 | 19.048 | 19.338 | 19.407 |
-| `verify_repository` (10k lines + 24 shards) | 25 | 16.172 | 23.290 | 24.151 | 24.359 |
-| `search_ledgers` (10k lines + 24 shards) | 25 | 9.608 | 23.810 | 26.278 | 26.961 |
-| `decide_hook` (`PreToolUse` shard deny) | 25 | 3.038 | 4.370 | 4.866 | 5.007 |
+| `parse_ledger` (10k lines) | 25 | 2.313 | 2.370 | 2.381 | 2.383 |
+| `plan_rotation` (10k lines) | 25 | 2.743 | 2.807 | 2.906 | 2.938 |
+| `verify_repository` (10k lines + 24 shards) | 25 | 7.067 | 7.189 | 7.193 | 7.194 |
+| `search_ledgers` (10k lines + 24 shards) | 25 | 1.835 | 1.871 | 1.900 | 1.909 |
+| `decide_hook` (`PreToolUse` shard deny) | 25 | 0.649 | 0.680 | 0.686 | 0.688 |
 
 ---
 
@@ -188,11 +188,11 @@ PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-
 
 | Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
 |---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.476 ms` p50 · `140` tests |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`4.05 ms` p50) · `36` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.228 ms` p50 · `74` tests |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, stall breaker & worktree port isolation | `0.240 ms` p50 · `42` tests |
-| **[`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate)** | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`3.04 ms` hook p50) · `25` tests |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `171` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `90` tests |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
+| **[`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate)** | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
 
 ---
 

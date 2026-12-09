@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from git_ledger_rotate.config import (
+    DEFAULT_PRESERVED_SENTINELS,
     FrozenShardEntry,
     LedgerConfig,
     LedgerError,
@@ -18,6 +19,10 @@ from git_ledger_rotate.config import (
 )
 from git_ledger_rotate.parser import (
     _sparse_candidate_lines,
+    check_markdown_contiguity,
+    check_structured_format,
+    ledger_extension,
+    ledger_format,
     parse_ledger,
     scan_shard_headers,
 )
@@ -96,7 +101,7 @@ def _scan_live_ledger(
     live_text: str,
     sentinel_set: frozenset[str],
     sealed_headers: Mapping[str, tuple[str, int]],
-) -> tuple[int, set[str], list[str], bool]:
+) -> tuple[list[str], set[str], list[str], bool]:
     """Single-pass non-fenced scanner for line count, sentinels, pointers, and resurrection prefilter."""
     raw_lines = live_text.splitlines()
     found_sentinels: set[str] = set()
@@ -155,7 +160,7 @@ def _scan_live_ledger(
             if match is not None:
                 referenced_shards.append(match.group(1).replace("\\", "/"))
 
-    return len(raw_lines), found_sentinels, referenced_shards, has_resurrection_candidate
+    return raw_lines, found_sentinels, referenced_shards, has_resurrection_candidate
 
 
 def _check_span_overlap(
@@ -224,16 +229,21 @@ def verify_repository(
                     listed_paths.add(entry.path)
                     listed_sha_by_path[entry.path] = entry.sha256
 
-    # 2. Recompute SHA-256, validate date ranges/chronology, and index sealed headers.
+    # 2. Recompute SHA-256, validate date ranges/chronology, format, contiguity, and sealed headers.
     sealed_headers: dict[str, tuple[str, int]] = {}
+    sealed_uids: dict[str, tuple[str, int]] = {}
     valid_date_cache: dict[str, bool] = {}
     prior_spans: list[tuple[str, str, str]] = []
     seen_step2: set[str] = set()
+    expected_ext = ledger_extension(effective_cfg.live_ledger)
+    fmt = ledger_format(effective_cfg.live_ledger)
+    is_structured = fmt in ("jsonl", "csv", "tsv")
     esc_prefix = re.escape(effective_cfg.archive_prefix)
+    esc_ext = re.escape(expected_ext)
     range_name_re = re.compile(
-        rf"^{esc_prefix}_(\d{{4}}-\d{{2}}-\d{{2}})_to_(\d{{4}}-\d{{2}}-\d{{2}})\.md$"
+        rf"^{esc_prefix}_(\d{{4}}-\d{{2}}-\d{{2}})_to_(\d{{4}}-\d{{2}}-\d{{2}}){esc_ext}$"
     )
-    month_name_re = re.compile(rf"^{esc_prefix}_(\d{{4}}-\d{{2}})\.md$")
+    month_name_re = re.compile(rf"^{esc_prefix}_(\d{{4}}-\d{{2}}){esc_ext}$")
 
     for entry in manifest_entries:
         is_duplicate = entry.path in seen_step2
@@ -291,6 +301,35 @@ def verify_repository(
 
         shard_text = shard_bytes.decode("utf-8", errors="replace")
         shard_headers = scan_shard_headers(shard_text, effective_cfg, valid_date_cache)
+        if is_structured:
+            for code, msg in check_structured_format(shard_text, fmt):
+                issues.append(VerifyIssue(code=code, path=entry.path, message=msg))
+        else:
+            contiguity_issues, shard_uids = check_markdown_contiguity(
+                shard_text,
+                effective_cfg,
+                is_shard=True,
+                precomputed_headers=shard_headers,
+            )
+            for code, msg in contiguity_issues:
+                issues.append(VerifyIssue(code=code, path=entry.path, message=msg))
+            if not is_duplicate:
+                for uid, uid_line in shard_uids.items():
+                    prior_uid_origin = sealed_uids.get(uid)
+                    if prior_uid_origin is not None:
+                        origin_shard, origin_line = prior_uid_origin
+                        issues.append(
+                            VerifyIssue(
+                                code="overlapping_shard_dates",
+                                path=entry.path,
+                                message=(
+                                    f"Line {uid_line} duplicates sealed ledger UID '{uid}' "
+                                    f"already archived in '{origin_shard}':{origin_line}."
+                                ),
+                            )
+                        )
+                    else:
+                        sealed_uids[uid] = (entry.path, uid_line)
         if not is_duplicate:
             for start_line, _iso_date, hdr in shard_headers:
                 prior_origin = sealed_headers.get(hdr)
@@ -386,8 +425,8 @@ def verify_repository(
 
     # 3. Detect unlisted shards on disk under archive_dir.
     shard_name_re = re.compile(
-        rf"^{re.escape(effective_cfg.archive_prefix)}_"
-        r"(?:20\d{2}-\d{2}-\d{2}_to_20\d{2}-\d{2}-\d{2}|20\d{2}-\d{2})\.md$"
+        rf"^{esc_prefix}_"
+        rf"(?:20\d{{2}}-\d{{2}}-\d{{2}}_to_20\d{{2}}-\d{{2}}-\d{{2}}|20\d{{2}}-\d{{2}}){esc_ext}$"
     )
     archive_dir_path = (
         root if effective_cfg.archive_dir in ("", ".") else root / effective_cfg.archive_dir
@@ -481,11 +520,12 @@ def verify_repository(
         live_text = live_path.read_text(encoding="utf-8")
         sentinel_set = frozenset(effective_cfg.preserved_sentinels)
         (
-            live_lines,
+            live_raw_lines,
             found_sentinels,
             referenced_shards,
             has_resurrection_candidate,
         ) = _scan_live_ledger(live_text, sentinel_set, sealed_headers)
+        live_lines = len(live_raw_lines)
 
         if effective_cfg.enforce_shard_pointers:
             referenced_set = set(referenced_shards)
@@ -551,8 +591,39 @@ def verify_repository(
                         )
                     )
 
+        if is_structured:
+            for code, msg in check_structured_format(live_text, fmt):
+                issues.append(VerifyIssue(code=code, path=effective_cfg.live_ledger, message=msg))
+        else:
+            live_contiguity_issues, live_uids = check_markdown_contiguity(
+                live_text,
+                effective_cfg,
+                precomputed_lines=live_raw_lines,
+            )
+            for code, msg in live_contiguity_issues:
+                issues.append(VerifyIssue(code=code, path=effective_cfg.live_ledger, message=msg))
+            for uid, uid_line in live_uids.items():
+                prior_uid_origin = sealed_uids.get(uid)
+                if prior_uid_origin is not None:
+                    origin_shard, origin_line = prior_uid_origin
+                    issues.append(
+                        VerifyIssue(
+                            code="resurrected_sealed_record",
+                            path=effective_cfg.live_ledger,
+                            message=(
+                                f"Line {uid_line} resurrects sealed ledger UID '{uid}' "
+                                f"already archived in {origin_shard}:{origin_line}."
+                            ),
+                        )
+                    )
+
+        default_md_sentinels = frozenset(DEFAULT_PRESERVED_SENTINELS)
         for sentinel in effective_cfg.preserved_sentinels:
-            if sentinel and sentinel not in found_sentinels:
+            if not sentinel:
+                continue
+            if is_structured and sentinel in default_md_sentinels:
+                continue
+            if sentinel not in found_sentinels:
                 issues.append(
                     VerifyIssue(
                         code="missing_sentinel",

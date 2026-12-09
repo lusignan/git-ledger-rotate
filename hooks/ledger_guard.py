@@ -106,11 +106,17 @@ def _needs_full_evaluation(payload: Mapping[str, Any]) -> bool:
         return False
 
     if isinstance(raw_args, str):
-        return "git" in raw_args and "merge" in raw_args
+        return (
+            ("git" in raw_args and ("merge" in raw_args or "pull" in raw_args))
+            or ("gh" in raw_args and "merge" in raw_args)
+        )
     if isinstance(raw_args, Mapping):
         for key in _SHELL_CMD_KEYS:
             val = raw_args.get(key)
-            if isinstance(val, str) and "git" in val and "merge" in val:
+            if isinstance(val, str) and (
+                ("git" in val and ("merge" in val or "pull" in val))
+                or ("gh" in val and "merge" in val)
+            ):
                 return True
     return False
 

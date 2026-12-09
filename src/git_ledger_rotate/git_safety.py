@@ -293,16 +293,78 @@ def enforce_worktree_safety(report: BranchSafetyReport, *, ignore_worktrees: boo
     )
 
 
+def resolve_git_commit(root: Path, ref: str) -> str | None:
+    """Resolve a Git revision to a commit SHA, or return None if invalid or outside a repo."""
+    if not _has_enclosing_git_dir(root):
+        return None
+    proc = _run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
+    if proc is None or proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha if sha else None
+
+
+def get_current_branch_name(root: Path) -> str | None:
+    """Return the checked-out short branch name, or None on detached HEAD / non-repo."""
+    if not _has_enclosing_git_dir(root):
+        return None
+    proc = _run_git(root, ["symbolic-ref", "--short", "HEAD"])
+    if proc is None or proc.returncode != 0:
+        return None
+    name = proc.stdout.strip()
+    return name if name else None
+
+
+def get_upstream_ref(root: Path) -> str | None:
+    """Return the configured upstream tracking ref for HEAD (e.g. 'origin/main'), or None."""
+    if not _has_enclosing_git_dir(root):
+        return None
+    proc = _run_git(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    if proc is None or proc.returncode != 0:
+        return None
+    ref = proc.stdout.strip()
+    return ref if ref else None
+
+
+def detect_base_branch_candidates(root: Path) -> tuple[str, ...]:
+    """Return deduplicated resolvable base branch refs (excluding the current branch)."""
+    if not _has_enclosing_git_dir(root):
+        return ()
+    current = get_current_branch_name(root)
+    raw_candidates: list[str] = []
+    origin_head = _run_git(root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if origin_head is not None and origin_head.returncode == 0:
+        sym = origin_head.stdout.strip()
+        if sym:
+            if sym.startswith("origin/"):
+                raw_candidates.append(sym[len("origin/") :])
+            raw_candidates.append(sym)
+    raw_candidates.extend(["main", "master", "origin/main", "origin/master"])
+
+    resolved: list[str] = []
+    seen_refs: set[str] = set()
+    for cand in raw_candidates:
+        if not cand or cand in seen_refs or (current is not None and cand == current):
+            continue
+        if resolve_git_commit(root, cand) is not None:
+            seen_refs.add(cand)
+            resolved.append(cand)
+    return tuple(resolved)
+
+
 def check_merge_anchor_safety(
     root: Path,
     cfg: LedgerConfig,
     branch: str,
+    *,
+    target_ref: str = "HEAD",
 ) -> MergeAnchorHazard | None:
-    """Return a MergeAnchorHazard if merging branch risks merge=union resurrection of archived rows."""
+    """Return a MergeAnchorHazard if merging branch into target_ref risks merge=union resurrection."""
     if not _has_enclosing_git_dir(root):
         return None
 
-    head_proc = _run_git(root, ["rev-parse", "--verify", "HEAD"])
+    target_spec = "HEAD" if target_ref == "HEAD" else f"{target_ref}^{{commit}}"
+    head_proc = _run_git(root, ["rev-parse", "--verify", target_spec])
     if head_proc is None or head_proc.returncode != 0:
         return None
     head_sha = head_proc.stdout.strip()
@@ -312,7 +374,7 @@ def check_merge_anchor_safety(
         return None
     branch_sha = branch_proc.stdout.strip()
 
-    mb_proc = _run_git(root, ["merge-base", "HEAD", branch_sha])
+    mb_proc = _run_git(root, ["merge-base", head_sha, branch_sha])
     if mb_proc is None or mb_proc.returncode != 0:
         return None
     merge_base = mb_proc.stdout.strip()
@@ -320,29 +382,46 @@ def check_merge_anchor_safety(
     if merge_base in (head_sha, branch_sha):
         return None
 
-    live_path = root / cfg.live_ledger
-    if not live_path.is_file():
-        return None
-    try:
-        live_text = live_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+    ledger_posix = cfg.live_ledger.replace("\\", "/")
+    manifest_posix = cfg.frozen_manifest.replace("\\", "/")
+
+    if target_ref == "HEAD":
+        live_path = root / cfg.live_ledger
+        if not live_path.is_file():
+            return None
+        try:
+            live_text = live_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+        has_sealed_shards = False
+        manifest_path = root / cfg.frozen_manifest
+        if manifest_path.is_file():
+            try:
+                entries = parse_frozen_manifest(manifest_path.read_text(encoding="utf-8"))
+                has_sealed_shards = len(entries) > 0
+            except (LedgerError, OSError, UnicodeDecodeError):
+                has_sealed_shards = False
+    else:
+        target_live_proc = _run_git(root, ["show", f"{head_sha}:{ledger_posix}"])
+        if target_live_proc is None or target_live_proc.returncode != 0:
+            return None
+        live_text = target_live_proc.stdout
+
+        has_sealed_shards = False
+        target_manifest_proc = _run_git(root, ["show", f"{head_sha}:{manifest_posix}"])
+        if target_manifest_proc is not None and target_manifest_proc.returncode == 0:
+            try:
+                entries = parse_frozen_manifest(target_manifest_proc.stdout)
+                has_sealed_shards = len(entries) > 0
+            except LedgerError:
+                has_sealed_shards = False
 
     parsed_live = parse_ledger(live_text, cfg)
     anchor: str | None = (
         parsed_live.records[0].raw_lines[0].rstrip("\r\n") if parsed_live.records else None
     )
 
-    has_sealed_shards = False
-    manifest_path = root / cfg.frozen_manifest
-    if manifest_path.is_file():
-        try:
-            entries = parse_frozen_manifest(manifest_path.read_text(encoding="utf-8"))
-            has_sealed_shards = len(entries) > 0
-        except (LedgerError, OSError, UnicodeDecodeError):
-            has_sealed_shards = False
-
-    ledger_posix = cfg.live_ledger.replace("\\", "/")
     show_proc = _run_git(root, ["show", f"{merge_base}:{ledger_posix}"])
     if show_proc is not None and show_proc.returncode == 0:
         base_text = show_proc.stdout

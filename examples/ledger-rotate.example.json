@@ -14,5 +14,5 @@
     "^[A-Z][A-Za-z0-9 ,'-]{0,90}\\(.*?\\b(20\\d{2}-\\d{2}-\\d{2})\\b"
   ],
   "enforce_shard_pointers": false,
-  "enforce_pre_merge_anchor_check": false
+  "enforce_pre_merge_anchor_check": true
 }

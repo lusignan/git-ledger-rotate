@@ -1,18 +1,205 @@
 from __future__ import annotations
 
+import csv
 import datetime
 import functools
+import hashlib
+import io
+import json
 import re
-from collections.abc import Sequence
+import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import NamedTuple
 
-from git_ledger_rotate.config import LedgerConfig, LedgerError
+from git_ledger_rotate.config import DEFAULT_RECORD_DATE_PATTERNS, LedgerConfig, LedgerError
 
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_LEADING_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})(?:$|[\sT])")
 _ISO_DATE_SEARCH_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _ISO_MONTH_EXACT_RE = re.compile(r"^\d{4}-\d{2}$")
-_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,})([^\r\n]*)", re.MULTILINE)
+_UID_MARKER_RE = re.compile(
+    r"<!--\s*ledger-uid(?:-(start|end))?\s*:\s*([A-Za-z0-9._-]+)\s*-->"
+)
+_UID_VALUE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}(?: |$)|={7}$|>{7}(?: |$))", re.MULTILINE)
+_POINTER_BULLET_LINE_RE = re.compile(r"^\s*-\s+Frozen shard:\s+")
+
+_STRUCTURED_JSONL_EXTS = frozenset({".jsonl", ".ndjson"})
+_STRUCTURED_CSV_EXTS = frozenset({".csv"})
+_STRUCTURED_TSV_EXTS = frozenset({".tsv"})
+_JSONL_DATE_KEYS: tuple[str, ...] = (
+    "date",
+    "timestamp",
+    "ts",
+    "created_at",
+    "time",
+    "datetime",
+    "day",
+    "at",
+    "recorded_at",
+    "occurred_at",
+)
+_SINGLETON_FIELD_KEYS = frozenset(
+    {
+        "id",
+        "uid",
+        "date",
+        "timestamp",
+        "author",
+        "owner",
+        "status",
+        "decision",
+        "summary",
+        "title",
+        "context",
+        "rationale",
+        "outcome",
+        "verdict",
+        "result",
+        "impact",
+        "scope",
+        "branch",
+        "commit",
+        "pr",
+        "ticket",
+        "issue",
+        "component",
+        "service",
+        "severity",
+        "priority",
+        "category",
+        "type",
+        "reason",
+    }
+)
+_SUBHEADING_RE = re.compile(r"^(#{4,6})[^\S\r\n]+([^\r\n]+)", re.MULTILINE)
+_BOLD_FIELD_RE = re.compile(
+    r"^(?:[-*][^\S\r\n]+)?\*\*(?:(?P<boldkey1>[A-Za-z][A-Za-z0-9 _/-]{0,40}?):\*\*|"
+    r"(?P<boldkey2>[A-Za-z][A-Za-z0-9 _/-]{0,40}?)\*\*[^\S\r\n]*:)(?:[^\S\r\n]|$)",
+    re.MULTILINE,
+)
+_PLAIN_LINE_RE = re.compile(r"^(?:[-*][ \t]+)?([A-Za-z][A-Za-z0-9_-]{1,30}):[ \t]+\S")
+
+
+def ledger_extension(path: str) -> str:
+    """Return normalized lowercase file extension for a ledger path (defaulting to .md)."""
+    suffix = PurePosixPath(path.replace("\\", "/")).suffix.lower()
+    return suffix if suffix else ".md"
+
+
+def ledger_format(path: str) -> str:
+    """Classify a ledger path into 'jsonl', 'csv', 'tsv', 'text', or 'markdown'."""
+    ext = ledger_extension(path)
+    if ext in _STRUCTURED_JSONL_EXTS:
+        return "jsonl"
+    if ext in _STRUCTURED_CSV_EXTS:
+        return "csv"
+    if ext in _STRUCTURED_TSV_EXTS:
+        return "tsv"
+    if ext == ".txt":
+        return "text"
+    return "markdown"
+
+
+def format_uid_marker(uid: str, *, role: str | None = None) -> str:
+    """Format an HTML comment UID marker for a Markdown ledger record."""
+    clean = uid.strip()
+    if not clean or not _UID_VALUE_RE.match(clean):
+        raise LedgerError(
+            f"Invalid ledger record UID {uid!r}; expected [A-Za-z0-9._-]+.",
+            exit_code=2,
+            rule_id="ledger.invalid_uid",
+        )
+    if role is None:
+        return f"<!-- ledger-uid: {clean} -->"
+    if role in ("start", "end"):
+        return f"<!-- ledger-uid-{role}: {clean} -->"
+    raise LedgerError(
+        f"Invalid UID marker role {role!r}; expected None, 'start', or 'end'.",
+        exit_code=2,
+        rule_id="ledger.invalid_uid",
+    )
+
+
+def extract_record_uids(lines: Sequence[str]) -> tuple[str, ...]:
+    """Extract unique non-fenced ledger UIDs in order of first appearance from record lines."""
+    found: list[str] = []
+    seen: set[str] = set()
+    fence_len = 0
+    for line in lines:
+        fence_len, is_fenced = update_fence_state(line, fence_len)
+        if is_fenced or "ledger-uid" not in line:
+            continue
+        for match in _UID_MARKER_RE.finditer(line):
+            uid = match.group(2)
+            if uid not in seen:
+                seen.add(uid)
+                found.append(uid)
+    return tuple(found)
+
+
+def stamp_record_uid(record_text: str, uid: str | None = None) -> str:
+    """Append a closing ledger-uid trailer to a Markdown record if none is already present."""
+    raw_lines = record_text.splitlines(keepends=True)
+    if not raw_lines:
+        return record_text
+    if extract_record_uids(raw_lines):
+        return record_text
+
+    effective_uid = uid if uid is not None else f"rec-{uuid.uuid4().hex[:12]}"
+    marker_str = format_uid_marker(effective_uid)
+    eol = "\r\n" if "\r\n" in record_text else "\n"
+
+    trailing_blank_start = len(raw_lines)
+    while trailing_blank_start > 0 and not raw_lines[trailing_blank_start - 1].strip():
+        trailing_blank_start -= 1
+
+    body = list(raw_lines[:trailing_blank_start])
+    trailing = list(raw_lines[trailing_blank_start:])
+    if body and not (body[-1].endswith("\n") or body[-1].endswith("\r")):
+        body[-1] = f"{body[-1]}{eol}"
+    body.append(f"{marker_str}{eol}")
+    return "".join(body) + "".join(trailing)
+
+
+def stamp_ledger_uids(
+    text: str,
+    cfg: LedgerConfig,
+    *,
+    uid_fn: Callable[[DatedRecord, int], str] | None = None,
+) -> str:
+    """Idempotently stamp unstamped Markdown records in a ledger with unique ledger-uid trailers."""
+    if ledger_format(cfg.live_ledger) in ("jsonl", "csv", "tsv"):
+        return text
+    parsed = parse_ledger(text, cfg)
+    if not parsed.records:
+        return text
+
+    used_uids: set[str] = set()
+    for rec in parsed.records:
+        used_uids.update(extract_record_uids(rec.raw_lines))
+
+    out_parts: list[str] = [*parsed.preamble_lines, *parsed.pre_record_lines]
+    for idx, rec in enumerate(parsed.records):
+        rec_text = "".join(rec.raw_lines)
+        if extract_record_uids(rec.raw_lines):
+            out_parts.append(rec_text)
+            continue
+        if uid_fn is not None:
+            candidate = uid_fn(rec, idx)
+        else:
+            digest = hashlib.sha256(f"{idx}:{rec_text}".encode("utf-8")).hexdigest()[:12]
+            candidate = f"rec-{digest}"
+        final_uid = candidate
+        suffix = 1
+        while final_uid in used_uids:
+            final_uid = f"{candidate}-{suffix}"
+            suffix += 1
+        used_uids.add(final_uid)
+        out_parts.append(stamp_record_uid(rec_text, uid=final_uid))
+    return "".join(out_parts)
 
 
 class DatedRecord(NamedTuple):
@@ -221,8 +408,225 @@ def _sparse_candidate_lines(
     return indices
 
 
+def _validate_cached_iso_date(candidate: str, valid_date_cache: dict[str, bool]) -> str | None:
+    is_valid = valid_date_cache.get(candidate)
+    if is_valid is None:
+        try:
+            datetime.date.fromisoformat(candidate)
+            is_valid = True
+        except ValueError:
+            is_valid = False
+        valid_date_cache[candidate] = is_valid
+    return candidate if is_valid else None
+
+
+def _extract_iso_date_from_value(
+    value: str,
+    valid_date_cache: dict[str, bool],
+    *,
+    leading_only: bool = False,
+) -> str | None:
+    lead = _ISO_DATE_LEADING_RE.match(value)
+    if lead is not None:
+        validated = _validate_cached_iso_date(lead.group(1), valid_date_cache)
+        if validated is not None:
+            return validated
+    if leading_only:
+        return None
+    for match in _ISO_DATE_SEARCH_RE.finditer(value):
+        validated = _validate_cached_iso_date(match.group(1), valid_date_cache)
+        if validated is not None:
+            return validated
+    return None
+
+
+def _extract_jsonl_record_date(
+    line_body: str,
+    cfg: LedgerConfig,
+    valid_date_cache: dict[str, bool],
+    *,
+    use_custom_patterns: bool,
+) -> str | None:
+    if use_custom_patterns:
+        matched = _match_record_date(line_body, cfg.compiled_patterns, valid_date_cache)
+        if matched is not None:
+            return matched
+    try:
+        parsed_obj = json.loads(line_body)
+    except ValueError:
+        if not use_custom_patterns:
+            return _match_record_date(line_body, cfg.compiled_patterns, valid_date_cache)
+        return None
+
+    if isinstance(parsed_obj, dict):
+        for key in _JSONL_DATE_KEYS:
+            val = parsed_obj.get(key)
+            if isinstance(val, str):
+                found = _extract_iso_date_from_value(val, valid_date_cache)
+                if found is not None:
+                    return found
+        for val in parsed_obj.values():
+            if isinstance(val, str):
+                found = _extract_iso_date_from_value(val, valid_date_cache, leading_only=True)
+                if found is not None:
+                    return found
+        for val in parsed_obj.values():
+            if isinstance(val, str):
+                found = _extract_iso_date_from_value(val, valid_date_cache)
+                if found is not None:
+                    return found
+    elif isinstance(parsed_obj, list):
+        for elem in parsed_obj:
+            if isinstance(elem, str):
+                found = _extract_iso_date_from_value(elem, valid_date_cache, leading_only=True)
+                if found is not None:
+                    return found
+        for elem in parsed_obj:
+            if isinstance(elem, str):
+                found = _extract_iso_date_from_value(elem, valid_date_cache)
+                if found is not None:
+                    return found
+    return None
+
+
+def _parse_jsonl_ledger(text: str, cfg: LedgerConfig) -> ParsedLedger:
+    raw_lines = text.splitlines(keepends=True)
+    if not raw_lines:
+        return ParsedLedger((), (), (), False, ())
+
+    use_custom_patterns = cfg.record_date_patterns != DEFAULT_RECORD_DATE_PATTERNS
+    valid_date_cache: dict[str, bool] = {}
+    record_starts: list[tuple[int, str]] = []
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        iso_date = _extract_jsonl_record_date(
+            line.rstrip("\r\n"),
+            cfg,
+            valid_date_cache,
+            use_custom_patterns=use_custom_patterns,
+        )
+        if iso_date is not None:
+            record_starts.append((idx, iso_date))
+
+    total_lines = len(raw_lines)
+    n_starts = len(record_starts)
+    records = tuple(
+        DatedRecord(
+            start_idx + 1,
+            record_starts[rec_i + 1][0] if rec_i + 1 < n_starts else total_lines,
+            iso_date,
+            tuple(
+                raw_lines[
+                    start_idx : (
+                        record_starts[rec_i + 1][0] if rec_i + 1 < n_starts else total_lines
+                    )
+                ]
+            ),
+        )
+        for rec_i, (start_idx, iso_date) in enumerate(record_starts)
+    )
+    if record_starts:
+        first_rec_idx = record_starts[0][0]
+        return ParsedLedger(
+            preamble_lines=tuple(raw_lines[:first_rec_idx]),
+            pre_record_lines=(),
+            records=records,
+            has_marker=False,
+            preserved_sentinels_found=(),
+        )
+    return ParsedLedger(tuple(raw_lines), (), (), False, ())
+
+
+def _parse_delimited_ledger(text: str, cfg: LedgerConfig, *, delimiter: str) -> ParsedLedger:
+    raw_lines = text.splitlines(keepends=True)
+    if not raw_lines:
+        return ParsedLedger((), (), (), False, ())
+
+    logical_rows: list[tuple[int, int, list[str]]] = []
+    reader = csv.reader(iter(raw_lines), delimiter=delimiter)
+    prev_line = 0
+    try:
+        for cells in reader:
+            cur_line = reader.line_num
+            if cur_line > prev_line:
+                logical_rows.append((prev_line, cur_line, cells))
+                prev_line = cur_line
+    except csv.Error:
+        logical_rows = [
+            (idx, idx + 1, raw_lines[idx].rstrip("\r\n").split(delimiter))
+            for idx in range(len(raw_lines))
+        ]
+        prev_line = len(raw_lines)
+    if prev_line < len(raw_lines):
+        logical_rows.append((prev_line, len(raw_lines), []))
+
+    use_custom_patterns = cfg.record_date_patterns != DEFAULT_RECORD_DATE_PATTERNS
+    valid_date_cache: dict[str, bool] = {}
+    record_starts: list[tuple[int, str]] = []
+    for row_start, _row_end, cells in logical_rows:
+        if not any(cell.strip() for cell in cells):
+            continue
+        iso_date: str | None = None
+        if use_custom_patterns:
+            iso_date = _match_record_date(
+                raw_lines[row_start].rstrip("\r\n"),
+                cfg.compiled_patterns,
+                valid_date_cache,
+            )
+        if iso_date is None:
+            for cell in cells:
+                iso_date = _extract_iso_date_from_value(cell, valid_date_cache, leading_only=True)
+                if iso_date is not None:
+                    break
+        if iso_date is None:
+            for cell in cells:
+                iso_date = _extract_iso_date_from_value(cell, valid_date_cache)
+                if iso_date is not None:
+                    break
+        if iso_date is not None:
+            record_starts.append((row_start, iso_date))
+
+    total_lines = len(raw_lines)
+    n_starts = len(record_starts)
+    records = tuple(
+        DatedRecord(
+            start_idx + 1,
+            record_starts[rec_i + 1][0] if rec_i + 1 < n_starts else total_lines,
+            iso_date,
+            tuple(
+                raw_lines[
+                    start_idx : (
+                        record_starts[rec_i + 1][0] if rec_i + 1 < n_starts else total_lines
+                    )
+                ]
+            ),
+        )
+        for rec_i, (start_idx, iso_date) in enumerate(record_starts)
+    )
+    if record_starts:
+        first_rec_idx = record_starts[0][0]
+        return ParsedLedger(
+            preamble_lines=tuple(raw_lines[:first_rec_idx]),
+            pre_record_lines=(),
+            records=records,
+            has_marker=False,
+            preserved_sentinels_found=(),
+        )
+    return ParsedLedger(tuple(raw_lines), (), (), False, ())
+
+
 def parse_ledger(text: str, cfg: LedgerConfig) -> ParsedLedger:
-    """Parse Markdown ledger text losslessly into preamble, pre-record lines, and dated records."""
+    """Parse ledger text losslessly into preamble, pre-record lines, and dated records."""
+    fmt = ledger_format(cfg.live_ledger)
+    if fmt == "jsonl":
+        return _parse_jsonl_ledger(text, cfg)
+    if fmt == "csv":
+        return _parse_delimited_ledger(text, cfg, delimiter=",")
+    if fmt == "tsv":
+        return _parse_delimited_ledger(text, cfg, delimiter="\t")
+
     raw_lines = text.splitlines(keepends=True)
     marker = cfg.records_start_marker
     sentinel_set = frozenset(cfg.preserved_sentinels)
@@ -395,7 +799,10 @@ def parse_ledger(text: str, cfg: LedgerConfig) -> ParsedLedger:
 
 
 def parse_shard_records(shard_text: str, cfg: LedgerConfig) -> tuple[DatedRecord, ...]:
-    """Parse dated records from a frozen shard, skipping the 5-line header when marker is unset."""
+    """Parse dated records from a frozen shard, skipping headers for Markdown or delimited shards."""
+    fmt = ledger_format(cfg.live_ledger)
+    if fmt in ("jsonl", "csv", "tsv"):
+        return parse_ledger(shard_text, cfg).records
     if cfg.records_start_marker:
         return parse_ledger(shard_text, cfg).records
     if shard_text.startswith("# Frozen Ledger Shard: "):
@@ -485,21 +892,44 @@ def _compile_multiline_record_pattern(patterns: tuple[str, ...]) -> re.Pattern[s
         return None
 
 
-def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
-    """Return sorted non-overlapping (start_offset, end_offset) byte ranges of fenced blocks."""
+def _compute_fenced_ranges_with_status(text: str) -> tuple[list[tuple[int, int]], int | None]:
+    """Return (sorted non-overlapping fenced byte ranges, offset of unclosed opening fence or None)."""
     ranges: list[tuple[int, int]] = []
     fence_len = 0
     open_start = 0
-    for match in _FENCE_LINE_RE.finditer(text):
-        tick_count = len(match.group(1))
-        if fence_len == 0:
-            fence_len = tick_count
-            open_start = match.start()
-        elif tick_count >= fence_len and not match.group(2).strip():
-            ranges.append((open_start, match.end()))
-            fence_len = 0
+    find = text.find
+    rfind = text.rfind
+    text_len = len(text)
+    pos = find("```", 0)
+    while pos != -1:
+        line_start = rfind("\n", 0, pos) + 1
+        line_end = find("\n", pos)
+        if line_end == -1:
+            line_end = text_len
+        lead_len = pos - line_start
+        if lead_len <= 3 and (lead_len == 0 or text[line_start:pos] == " " * lead_len):
+            tick_end = pos + 3
+            while tick_end < line_end and text[tick_end] == "`":
+                tick_end += 1
+            tick_count = tick_end - pos
+            if fence_len == 0:
+                fence_len = tick_count
+                open_start = line_start
+            elif tick_count >= fence_len and not text[tick_end:line_end].strip():
+                end_off = line_end - 1 if line_end > line_start and text[line_end - 1] == "\r" else line_end
+                ranges.append((open_start, end_off))
+                fence_len = 0
+        pos = find("```", line_end + 1) if line_end < text_len else -1
+    unclosed_offset: int | None = None
     if fence_len > 0:
-        ranges.append((open_start, len(text)))
+        unclosed_offset = open_start
+        ranges.append((open_start, text_len))
+    return ranges, unclosed_offset
+
+
+def _compute_fenced_ranges(text: str) -> list[tuple[int, int]]:
+    """Return sorted non-overlapping (start_offset, end_offset) byte ranges of fenced blocks."""
+    ranges, _unclosed = _compute_fenced_ranges_with_status(text)
     return ranges
 
 
@@ -533,6 +963,11 @@ def scan_shard_headers(
     valid_date_cache: dict[str, bool] | None = None,
 ) -> list[tuple[int, str, str]]:
     """Fast-path scan returning (start_line_1based, iso_date, header_stripped) for a frozen shard."""
+    if ledger_format(cfg.live_ledger) in ("jsonl", "csv", "tsv"):
+        return [
+            (rec.start_line, rec.iso_date, rec.raw_lines[0].rstrip("\r\n"))
+            for rec in parse_shard_records(shard_text, cfg)
+        ]
     if not cfg.records_start_marker and shard_text.startswith("# Frozen Ledger Shard: "):
         return [
             (rec.start_line, rec.iso_date, rec.raw_lines[0].rstrip("\r\n"))
@@ -822,3 +1257,688 @@ def split_for_rotation(
         live_retained_lines=tuple(live_retained_lines),
         first_retained_header_line=first_retained_header,
     )
+
+
+def _has_unclosed_csv_quote(text: str, delimiter: str) -> bool:
+    in_quotes = False
+    at_field_start = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quotes:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_quotes = False
+            i += 1
+        else:
+            if at_field_start and ch == '"':
+                in_quotes = True
+                at_field_start = False
+            elif ch == delimiter or ch in ("\r", "\n"):
+                at_field_start = True
+            else:
+                at_field_start = False
+            i += 1
+    return in_quotes
+
+
+def check_structured_format(text: str, fmt: str) -> list[tuple[str, str]]:
+    """Validate structural integrity of JSONL/NDJSON or CSV/TSV ledger/shard text."""
+    issues: list[tuple[str, str]] = []
+    if fmt == "jsonl":
+        for ln, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if (
+                line.startswith("# Frozen Ledger Shard:")
+                or line.startswith("- Frozen shard:")
+                or stripped.startswith("<!-- ledger:")
+            ):
+                issues.append(
+                    (
+                        "invalid_shard_format",
+                        f"Line {ln}: Markdown header or marker is not valid inside JSONL/NDJSON ledger.",
+                    )
+                )
+                continue
+            if not stripped:
+                issues.append(
+                    (
+                        "invalid_shard_format",
+                        f"Line {ln}: blank line is not valid inside JSONL/NDJSON ledger.",
+                    )
+                )
+                continue
+            try:
+                json.loads(stripped)
+            except ValueError as exc:
+                issues.append(
+                    (
+                        "invalid_shard_format",
+                        f"Line {ln}: invalid JSON ({exc}).",
+                    )
+                )
+        return issues
+
+    if fmt in ("csv", "tsv"):
+        delim = "\t" if fmt == "tsv" else ","
+        label = fmt.upper()
+        if _has_unclosed_csv_quote(text, delim):
+            issues.append(
+                (
+                    "invalid_shard_format",
+                    f"Unclosed quoted field detected in {label} ledger.",
+                )
+            )
+            return issues
+        reader = csv.reader(io.StringIO(text), delimiter=delim)
+        expected_cols: int | None = None
+        row_idx = 0
+        try:
+            for row in reader:
+                if not row or not any(cell.strip() for cell in row):
+                    continue
+                row_idx += 1
+                first_cell = row[0]
+                if (
+                    first_cell.startswith("# Frozen Ledger Shard:")
+                    or first_cell.startswith("- Frozen shard:")
+                    or first_cell.strip().startswith("<!-- ledger:")
+                ):
+                    issues.append(
+                        (
+                            "invalid_shard_format",
+                            f"Line {reader.line_num}: Markdown header or marker is not valid inside "
+                            f"{label} ledger.",
+                        )
+                    )
+                    continue
+                if expected_cols is None:
+                    expected_cols = len(row)
+                elif len(row) != expected_cols:
+                    issues.append(
+                        (
+                            "invalid_shard_format",
+                            f"Row {row_idx} (line {reader.line_num}): expected {expected_cols} "
+                            f"{label} columns, got {len(row)}.",
+                        )
+                    )
+        except csv.Error as exc:
+            issues.append(
+                (
+                    "invalid_shard_format",
+                    f"Invalid {label} syntax: {exc}.",
+                )
+            )
+        return issues
+
+    return issues
+
+
+def _line_start_offset(text: str, target_line_1based: int) -> int:
+    if target_line_1based <= 1:
+        return 0
+    pos = 0
+    remaining = target_line_1based - 1
+    find_nl = text.find
+    while remaining > 0:
+        nl = find_nl("\n", pos)
+        if nl == -1:
+            return len(text)
+        pos = nl + 1
+        remaining -= 1
+    return pos
+
+
+def _offset_in_fences(
+    offset: int,
+    fenced_ranges: Sequence[tuple[int, int]],
+    start_idx: int,
+) -> tuple[bool, int]:
+    idx = start_idx
+    n_fences = len(fenced_ranges)
+    while idx < n_fences and fenced_ranges[idx][1] < offset:
+        idx += 1
+    in_fence = idx < n_fences and fenced_ranges[idx][0] <= offset
+    return in_fence, idx
+
+
+def _scan_pre_record_orphans(
+    text: str,
+    cfg: LedgerConfig,
+    marker_after: int,
+    fenced_ranges: Sequence[tuple[int, int]],
+    sentinel_set: frozenset[str],
+    orphaned_uid_lines: set[int],
+    issues: list[tuple[str, str]],
+) -> int:
+    """Scan lines after records_start_marker until first dated record, flagging orphaned lines.
+
+    Returns the byte offset of the first dated record header (or len(text) if none).
+    """
+    text_len = len(text)
+    if marker_after >= text_len:
+        return text_len
+    valid_date_cache: dict[str, bool] = {}
+    compiled = cfg.compiled_patterns
+    pos = marker_after
+    cur_line = text.count("\n", 0, marker_after) + 1
+    f_idx = 0
+    find_nl = text.find
+    while pos < text_len:
+        nl = find_nl("\n", pos)
+        line_end = nl if nl != -1 else text_len
+        raw_line = text[pos:line_end].rstrip("\r")
+        in_fence, f_idx = _offset_in_fences(pos, fenced_ranges, f_idx)
+        if not in_fence:
+            stripped = raw_line.strip()
+            if stripped:
+                if _match_record_date(raw_line, compiled, valid_date_cache) is not None:
+                    return pos
+                uid_m = _UID_MARKER_RE.search(stripped)
+                if uid_m is not None:
+                    orphaned_uid_lines.add(cur_line)
+                    issues.append(
+                        (
+                            "orphaned_record_line",
+                            f"Line {cur_line}: orphaned ledger UID marker '{uid_m.group(2)}' "
+                            "outside any dated record.",
+                        )
+                    )
+                elif (
+                    stripped not in sentinel_set
+                    and not _POINTER_BULLET_LINE_RE.match(raw_line)
+                    and not (stripped.startswith("<!--") and stripped.endswith("-->"))
+                ):
+                    issues.append(
+                        (
+                            "orphaned_record_line",
+                            f"Line {cur_line}: orphaned content line between records_start_marker "
+                            f"and first dated record: {stripped[:80]!r}.",
+                        )
+                    )
+        if nl == -1:
+            return text_len
+        pos = nl + 1
+        cur_line += 1
+    return text_len
+
+
+def _compute_fenced_line_ranges(
+    text: str,
+    fenced_ranges: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Convert byte-offset fenced ranges to 1-based inclusive (start_line, end_line) tuples."""
+    if not fenced_ranges:
+        return []
+    out: list[tuple[int, int]] = []
+    count_nl = text.count
+    prev_pos = 0
+    cur_line = 1
+    for start_off, end_off in fenced_ranges:
+        cur_line += count_nl("\n", prev_pos, start_off)
+        start_ln = cur_line
+        cur_line += count_nl("\n", start_off, end_off)
+        end_ln = cur_line
+        prev_pos = end_off
+        out.append((start_ln, end_ln))
+    return out
+
+
+def check_markdown_contiguity(
+    text: str,
+    cfg: LedgerConfig,
+    *,
+    is_shard: bool = False,
+    precomputed_headers: Sequence[tuple[int, str, str]] | None = None,
+    precomputed_lines: Sequence[str] | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, int]]:
+    """Verify Markdown record contiguity, UID integrity, and structural non-interleaving.
+
+    Returns (issues, seen_uids) where issues is a list of (code, message) pairs and
+    seen_uids maps each record UID to its first 1-based line number in text.
+    """
+    issues: list[tuple[str, str]] = []
+    seen_uids: dict[str, int] = {}
+
+    has_fences = "```" in text
+    fenced_ranges: list[tuple[int, int]] = []
+    if has_fences:
+        fenced_ranges, unclosed_offset = _compute_fenced_ranges_with_status(text)
+        if unclosed_offset is not None:
+            unclosed_line = text.count("\n", 0, unclosed_offset) + 1
+            issues.append(
+                (
+                    "broken_record_block",
+                    f"Line {unclosed_line}: unclosed fenced code block breaks record boundaries.",
+                )
+            )
+
+    if "<<<<<<<" in text or ">>>>>>>" in text:
+        f_idx = 0
+        for match in _CONFLICT_MARKER_RE.finditer(text):
+            m_start = match.start()
+            in_fence, f_idx = _offset_in_fences(m_start, fenced_ranges, f_idx)
+            if in_fence:
+                continue
+            conflict_line = text.count("\n", 0, m_start) + 1
+            issues.append(
+                (
+                    "broken_record_block",
+                    f"Line {conflict_line}: unresolved Git merge conflict marker detected.",
+                )
+            )
+
+    sentinel_set = frozenset(cfg.preserved_sentinels)
+    orphaned_uid_lines: set[int] = set()
+    marker = cfg.records_start_marker
+    marker_after = (
+        _find_first_marker_after_offset(text, marker, fenced_ranges)
+        if (marker and marker in text)
+        else 0
+    )
+
+    first_rec_offset: int | None = None
+    first_rec_line_hint = 1
+    if marker_after > 0:
+        if precomputed_headers:
+            first_hdr_ln = precomputed_headers[0][0]
+            marker_end_ln = text.count("\n", 0, marker_after) + 1
+            if marker_end_ln == first_hdr_ln:
+                first_rec_offset = marker_after
+                first_rec_line_hint = first_hdr_ln
+            else:
+                first_rec_offset = _scan_pre_record_orphans(
+                    text,
+                    cfg,
+                    marker_after,
+                    fenced_ranges,
+                    sentinel_set,
+                    orphaned_uid_lines,
+                    issues,
+                )
+                first_rec_line_hint = text.count("\n", 0, first_rec_offset) + 1
+        else:
+            first_rec_offset = _scan_pre_record_orphans(
+                text,
+                cfg,
+                marker_after,
+                fenced_ranges,
+                sentinel_set,
+                orphaned_uid_lines,
+                issues,
+            )
+            first_rec_line_hint = text.count("\n", 0, first_rec_offset) + 1
+
+    # Collect structural tokens using C-speed pre-filters before doing full header scans.
+    scan_start = first_rec_offset if first_rec_offset is not None else 0
+    tokens: list[tuple[int, str, str, str]] = []  # (line_1based, kind, primary, secondary)
+
+    if "####" in text:
+        f_idx = 0
+        prev_pos = scan_start
+        cur_ln = first_rec_line_hint
+        count_nl = text.count
+        for m in _SUBHEADING_RE.finditer(text, scan_start):
+            m_start = m.start()
+            in_fence, f_idx = _offset_in_fences(m_start, fenced_ranges, f_idx)
+            if not in_fence:
+                cur_ln += count_nl("\n", prev_pos, m_start)
+                prev_pos = m_start
+                tokens.append((cur_ln, "sub", m.group(1), m.group(2)))
+
+    if "**" in text:
+        f_idx = 0
+        prev_pos = scan_start
+        cur_ln = first_rec_line_hint
+        count_nl = text.count
+        for m in _BOLD_FIELD_RE.finditer(text, scan_start):
+            m_start = m.start()
+            in_fence, f_idx = _offset_in_fences(m_start, fenced_ranges, f_idx)
+            if not in_fence:
+                cur_ln += count_nl("\n", prev_pos, m_start)
+                prev_pos = m_start
+                bk = m.group("boldkey1") or m.group("boldkey2") or ""
+                tokens.append((cur_ln, "bold", bk, ""))
+
+    if ":" in text:
+        lines_seq = precomputed_lines if precomputed_lines is not None else text.splitlines()
+        start_idx = max(0, first_rec_line_hint - 1)
+        had_prior_tokens = bool(tokens)
+        slice_lines = lines_seq[start_idx:] if start_idx else lines_seq
+        cand_pairs = [
+            (idx, ln, colon_pos)
+            for idx, ln in enumerate(slice_lines, start=start_idx)
+            if (
+                (colon_pos := ln.find(":", 1, 36)) != -1
+                and (ln.find(" ", 2, colon_pos) == -1 or ln[2] in (" ", "\t"))
+            )
+        ]
+        if cand_pairs:
+            fenced_lines = _compute_fenced_line_ranges(text, fenced_ranges) if fenced_ranges else []
+            n_fl = len(fenced_lines)
+            f_idx = 0
+            plain_match = _PLAIN_LINE_RE.match
+            for idx, ln, colon_pos in cand_pairs:
+                ln_1 = idx + 1
+                if n_fl:
+                    while f_idx < n_fl and fenced_lines[f_idx][1] < ln_1:
+                        f_idx += 1
+                    if f_idx < n_fl and fenced_lines[f_idx][0] <= ln_1:
+                        continue
+                if (
+                    colon_pos + 2 < len(ln)
+                    and ln[colon_pos + 1] == " "
+                    and ln[colon_pos + 2] not in (" ", "\t")
+                    and (ln[0] == "-" or ln[0] == "*")
+                    and ln[1] == " "
+                    and ln[2].isalpha()
+                ):
+                    key_cand = ln[2:colon_pos]
+                    if 2 <= len(key_cand) <= 31 and key_cand.replace("_", "").replace("-", "").isalnum():
+                        tokens.append((ln_1, "plain", key_cand, ""))
+                        continue
+                pm = plain_match(ln)
+                if pm is not None:
+                    tokens.append((ln_1, "plain", pm.group(1), ""))
+            if had_prior_tokens and len(tokens) > 1:
+                tokens.sort(key=lambda item: item[0])
+
+    has_uid = "ledger-uid" in text
+    if not tokens and not has_uid:
+        return issues, seen_uids
+
+    headers: list[tuple[int, str, str]] = (
+        list(precomputed_headers) if precomputed_headers is not None else scan_shard_headers(text, cfg)
+    )
+    resolved_first_rec_offset = _line_start_offset(text, headers[0][0]) if headers else len(text)
+
+    if tokens and headers:
+        header_lines = [ln for ln, _iso, _hdr in headers]
+        first_hdr_line = header_lines[0]
+        n_headers = len(header_lines)
+        n_tokens = len(tokens)
+        rec_idx = 0
+
+        bold_keys: dict[str, int] = {}
+        singleton_keys: dict[str, int] = {}
+        plain_keys: dict[str, list[int]] = {}
+        subheadings: dict[tuple[str, str], int] = {}
+        reported_bold: set[str] = set()
+        reported_singleton: set[str] = set()
+        reported_subheadings: set[tuple[str, str]] = set()
+        record_dirty = False
+
+        def _flush_record(record_start_line: int) -> None:
+            nonlocal record_dirty
+            if not record_dirty:
+                return
+            if plain_keys:
+                dup_plain = [
+                    key
+                    for key, lines_list in plain_keys.items()
+                    if len(lines_list) >= 2 and key not in reported_singleton
+                ]
+                if len(dup_plain) >= 2:
+                    issues.append(
+                        (
+                            "interleaved_record",
+                            f"Record starting at line {record_start_line} contains multiple "
+                            f"interleaved duplicate fields ({', '.join(dup_plain[:4])}).",
+                        )
+                    )
+                plain_keys.clear()
+            if bold_keys:
+                bold_keys.clear()
+            if singleton_keys:
+                singleton_keys.clear()
+            if subheadings:
+                subheadings.clear()
+            if reported_bold:
+                reported_bold.clear()
+            if reported_singleton:
+                reported_singleton.clear()
+            if reported_subheadings:
+                reported_subheadings.clear()
+            record_dirty = False
+
+        for tok_i, (cur_line, kind, primary, secondary) in enumerate(tokens):
+            if cur_line < first_hdr_line:
+                continue
+            if rec_idx + 1 < n_headers and header_lines[rec_idx + 1] <= cur_line:
+                if record_dirty:
+                    _flush_record(header_lines[rec_idx])
+                while rec_idx + 1 < n_headers and header_lines[rec_idx + 1] <= cur_line:
+                    rec_idx += 1
+
+            rec_start_line = header_lines[rec_idx]
+            if cur_line == rec_start_line:
+                continue
+
+            # If this is the sole token in the current record, it cannot duplicate any field.
+            if not record_dirty and (
+                tok_i + 1 >= n_tokens
+                or (rec_idx + 1 < n_headers and tokens[tok_i + 1][0] >= header_lines[rec_idx + 1])
+            ):
+                continue
+
+            record_dirty = True
+            if kind == "sub":
+                sub_text = " ".join(secondary.strip().lower().split())
+                sub_key = (primary, sub_text)
+                if sub_key in subheadings:
+                    if sub_key not in reported_subheadings:
+                        reported_subheadings.add(sub_key)
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Line {cur_line}: duplicate subheading '{primary} "
+                                f"{secondary.strip()}' inside record starting at "
+                                f"line {rec_start_line} (first seen at line {subheadings[sub_key]}).",
+                            )
+                        )
+                else:
+                    subheadings[sub_key] = cur_line
+                continue
+
+            if kind == "bold":
+                b_key = " ".join(primary.strip().lower().split())
+                if b_key in bold_keys or (b_key in _SINGLETON_FIELD_KEYS and b_key in singleton_keys):
+                    if b_key not in reported_bold and b_key not in reported_singleton:
+                        reported_bold.add(b_key)
+                        first_seen = bold_keys.get(b_key, singleton_keys.get(b_key, rec_start_line))
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Line {cur_line}: duplicate structured field '{primary.strip()}' "
+                                f"inside record starting at line {rec_start_line} "
+                                f"(first seen at line {first_seen}).",
+                            )
+                        )
+                else:
+                    bold_keys[b_key] = cur_line
+                    if b_key in _SINGLETON_FIELD_KEYS:
+                        singleton_keys[b_key] = cur_line
+                continue
+
+            p_key = primary.strip().lower()
+            if p_key in _SINGLETON_FIELD_KEYS:
+                if p_key in singleton_keys:
+                    if p_key not in reported_singleton and p_key not in reported_bold:
+                        reported_singleton.add(p_key)
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Line {cur_line}: duplicate field '{primary.strip()}' "
+                                f"inside record starting at line {rec_start_line} "
+                                f"(first seen at line {singleton_keys[p_key]}).",
+                            )
+                        )
+                else:
+                    singleton_keys[p_key] = cur_line
+            else:
+                plain_keys.setdefault(p_key, []).append(cur_line)
+
+        _flush_record(header_lines[rec_idx])
+
+    # Strict UID contiguity checks whenever any ledger-uid marker appears outside code fences.
+    if has_uid:
+        f_idx = 0
+        for uid_match in _UID_MARKER_RE.finditer(text, 0, resolved_first_rec_offset):
+            m_start = uid_match.start()
+            in_fence, f_idx = _offset_in_fences(m_start, fenced_ranges, f_idx)
+            if in_fence:
+                continue
+            uid_line = text.count("\n", 0, m_start) + 1
+            if uid_line not in orphaned_uid_lines:
+                orphaned_uid_lines.add(uid_line)
+                issues.append(
+                    (
+                        "orphaned_record_line",
+                        f"Line {uid_line}: orphaned ledger UID marker '{uid_match.group(2)}' "
+                        "outside any dated record.",
+                    )
+                )
+
+        if headers:
+            records = parse_shard_records(text, cfg) if is_shard else parse_ledger(text, cfg).records
+            for rec in records:
+                rec_fence = 0
+                occurrences: list[tuple[int, int, str | None, str, bool]] = []
+                content_rel_indices: list[int] = []
+                inline_uid_body_rel: set[int] = set()
+
+                for rel_idx, raw_line in enumerate(rec.raw_lines):
+                    rec_fence, is_fenced = update_fence_state(raw_line, rec_fence)
+                    if is_fenced:
+                        continue
+                    abs_ln = rec.start_line + rel_idx
+                    line_stripped = raw_line.strip()
+                    if not line_stripped:
+                        continue
+
+                    matches_on_line = (
+                        list(_UID_MARKER_RE.finditer(raw_line)) if "ledger-uid" in raw_line else []
+                    )
+                    if len(matches_on_line) > 1:
+                        found_ids = ", ".join(m.group(2) for m in matches_on_line)
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Line {abs_ln}: multiple ledger UID markers on one line ({found_ids}) "
+                                f"in record starting at line {rec.start_line}.",
+                            )
+                        )
+
+                    remainder = _UID_MARKER_RE.sub("", raw_line).strip() if matches_on_line else line_stripped
+                    is_standalone = bool(matches_on_line) and not remainder
+                    for m in matches_on_line:
+                        occurrences.append((rel_idx, abs_ln, m.group(1), m.group(2), is_standalone))
+                        if rel_idx > 0 and not is_standalone:
+                            inline_uid_body_rel.add(rel_idx)
+
+                    if rel_idx > 0 and remainder and remainder not in sentinel_set:
+                        content_rel_indices.append(rel_idx)
+
+                if not occurrences:
+                    continue
+
+                distinct_uids = list(dict.fromkeys(occ[3] for occ in occurrences))
+                if len(distinct_uids) > 1:
+                    issues.append(
+                        (
+                            "interleaved_record",
+                            f"Record starting at line {rec.start_line} mixes multiple interleaved "
+                            f"ledger UIDs ({', '.join(distinct_uids)}).",
+                        )
+                    )
+
+                for uid in distinct_uids:
+                    first_ln = next(occ[1] for occ in occurrences if occ[3] == uid)
+                    if uid in seen_uids:
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Record starting at line {rec.start_line} splits or duplicates "
+                                f"ledger UID '{uid}' already seen at line {seen_uids[uid]}.",
+                            )
+                        )
+                    else:
+                        seen_uids[uid] = first_ln
+
+                starts = [occ for occ in occurrences if occ[2] == "start"]
+                ends = [occ for occ in occurrences if occ[2] == "end"]
+                if starts or ends:
+                    if len(starts) != 1 or len(ends) != 1:
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Record starting at line {rec.start_line} has unmatched "
+                                f"ledger-uid-start ({len(starts)}) / ledger-uid-end ({len(ends)}) markers.",
+                            )
+                        )
+                    else:
+                        st_occ = starts[0]
+                        en_occ = ends[0]
+                        if st_occ[3] != en_occ[3] or st_occ[0] > en_occ[0]:
+                            issues.append(
+                                (
+                                    "interleaved_record",
+                                    f"Record starting at line {rec.start_line} has mismatched or "
+                                    f"inverted ledger-uid-start '{st_occ[3]}' and "
+                                    f"ledger-uid-end '{en_occ[3]}'.",
+                                )
+                            )
+                        trailing_after_end = [c for c in content_rel_indices if c > en_occ[0]]
+                        if trailing_after_end:
+                            issues.append(
+                                (
+                                    "interleaved_record",
+                                    f"Line {rec.start_line + trailing_after_end[0]}: content appears "
+                                    f"after closing ledger-uid-end '{en_occ[3]}' (line {en_occ[1]}) "
+                                    f"in record starting at line {rec.start_line}.",
+                                )
+                            )
+
+                plain_standalones = [occ for occ in occurrences if occ[2] is None and occ[4]]
+                if plain_standalones:
+                    trailers_after_body = [
+                        occ
+                        for occ in plain_standalones
+                        if any(c < occ[0] for c in content_rel_indices)
+                    ]
+                    if len(trailers_after_body) > 1 or len(plain_standalones) > 2:
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Record starting at line {rec.start_line} contains duplicate "
+                                f"standalone ledger-uid trailers ({len(plain_standalones)} found).",
+                            )
+                        )
+                    for tr_occ in trailers_after_body:
+                        after_trailer = [c for c in content_rel_indices if c > tr_occ[0]]
+                        if after_trailer:
+                            issues.append(
+                                (
+                                    "interleaved_record",
+                                    f"Line {rec.start_line + after_trailer[0]}: content appears after "
+                                    f"closing UID trailer '{tr_occ[3]}' (line {tr_occ[1]}) in record "
+                                    f"starting at line {rec.start_line} (split UID trailer).",
+                                )
+                            )
+                            break
+
+                if len(inline_uid_body_rel) >= 2:
+                    untagged_body = [c for c in content_rel_indices if c not in inline_uid_body_rel]
+                    if untagged_body:
+                        issues.append(
+                            (
+                                "interleaved_record",
+                                f"Line {rec.start_line + untagged_body[0]}: untagged line interleaved "
+                                f"inside per-line UID-stamped record starting at line {rec.start_line}.",
+                            )
+                        )
+
+    return issues, seen_uids

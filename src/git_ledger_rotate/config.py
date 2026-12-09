@@ -22,7 +22,7 @@ DEFAULT_RECORD_DATE_PATTERNS: tuple[str, ...] = (
     r"^[A-Z][A-Za-z0-9 ,'-]{0,90}\(.*?\b(20\d{2}-\d{2}-\d{2})\b",
 )
 DEFAULT_ENFORCE_SHARD_POINTERS = False
-DEFAULT_ENFORCE_PRE_MERGE_ANCHOR_CHECK = False
+DEFAULT_ENFORCE_PRE_MERGE_ANCHOR_CHECK = True
 DEFAULT_ADVISORY_WARN_FRACTION = 0.90
 
 ENV_CONFIG_VAR = "GIT_LEDGER_ROTATE_CONFIG"
@@ -402,6 +402,12 @@ class _TomlParser:
     def _parse_basic_string(self) -> str:
         assert self._text[self._pos] == '"'
         self._pos += 1
+        quote_idx = self._text.find('"', self._pos)
+        if quote_idx != -1:
+            segment = self._text[self._pos : quote_idx]
+            if "\\" not in segment and "\n" not in segment and "\r" not in segment:
+                self._pos = quote_idx + 1
+                return segment
         out: list[str] = []
         while self._pos < self._len:
             ch = self._text[self._pos]

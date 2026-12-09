@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import csv
+import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from git_ledger_rotate.archiver import plan_rotation, rotate_ledger
+from git_ledger_rotate import archiver as archiver_mod
+from git_ledger_rotate.archiver import _resolve_lock_path, plan_rotation, rotate_ledger
 from git_ledger_rotate.cli import main as cli_main
 from git_ledger_rotate.config import (
     ENV_CONFIG_VAR,
@@ -18,6 +26,7 @@ from git_ledger_rotate.config import (
     parse_toml,
     serialize_frozen_manifest,
 )
+from git_ledger_rotate.git_safety import check_branch_safety
 from git_ledger_rotate.parser import parse_ledger, split_for_rotation
 from git_ledger_rotate.verify import verify_repository
 
@@ -364,6 +373,320 @@ class ParserAndArchiverTests(unittest.TestCase):
                     os.environ.pop(ENV_CONFIG_VAR, None)
                 else:
                     os.environ[ENV_CONFIG_VAR] = prev
+
+    def test_cas_abort_on_concurrent_modification_during_scan_and_before_swap(self) -> None:
+        # 1. Concurrent modification during git branch safety scan aborts before touching shard/manifest.
+        with tempfile.TemporaryDirectory(prefix="glr-cas-scan-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            orig_live = (
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Old Record\n- Body 1.\n\n"
+                "### 2026-01-02 - Kept Record\n- Body 2.\n\n"
+            )
+            live_path.write_text(orig_live, encoding="utf-8")
+            concurrent_append = "### 2026-01-03 - Concurrent Append\n- Must not be lost.\n\n"
+
+            real_check = check_branch_safety
+
+            def mutating_branch_check(*args: object, **kwargs: object) -> object:
+                live_path.write_text(orig_live + concurrent_append, encoding="utf-8")
+                return real_check(*args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(archiver_mod, "check_branch_safety", side_effect=mutating_branch_check):
+                with self.assertRaises(LedgerError) as cas_ctx:
+                    rotate_ledger(root, cfg, through="2026-01-01", today="2026-01-10")
+
+            self.assertEqual(cas_ctx.exception.exit_code, 2)
+            self.assertEqual(cas_ctx.exception.rule_id, "ledger.concurrent_modification_detected")
+            self.assertEqual(live_path.read_text(encoding="utf-8"), orig_live + concurrent_append)
+            self.assertFalse((root / cfg.frozen_manifest).exists())
+            self.assertFalse((root / "docs/decisions/decisions_2026-01-01_to_2026-01-01.md").exists())
+            self.assertEqual(list(root.rglob("*.tmp")), [])
+
+        # 2. Concurrent edit before final live_path replace aborts and rolls back shard/manifest.
+        with tempfile.TemporaryDirectory(prefix="glr-cas-swap-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            orig_live = (
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Old Record\n- Body 1.\n\n"
+                "### 2026-01-02 - Kept Record\n- Body 2.\n\n"
+            )
+            live_path.write_text(orig_live, encoding="utf-8")
+            late_append = "### 2026-01-04 - Last Microsecond Append\n- Preserved intact.\n\n"
+            swap_count = 0
+
+            def racing_replace(src: Path, dst: Path) -> None:
+                nonlocal swap_count
+                swap_count += 1
+                os.replace(src, dst)
+                if swap_count == 2:
+                    # Mutate live_path right after manifest swap, immediately before live swap.
+                    live_path.write_text(orig_live + late_append, encoding="utf-8")
+
+            with self.assertRaises(LedgerError) as swap_ctx:
+                rotate_ledger(
+                    root,
+                    cfg,
+                    through="2026-01-01",
+                    today="2026-01-10",
+                    _replace_fn=racing_replace,
+                )
+
+            self.assertEqual(swap_ctx.exception.exit_code, 2)
+            self.assertEqual(swap_ctx.exception.rule_id, "ledger.concurrent_modification_detected")
+            self.assertEqual(live_path.read_text(encoding="utf-8"), orig_live + late_append)
+            self.assertFalse((root / cfg.frozen_manifest).exists())
+            self.assertFalse((root / "docs/decisions/decisions_2026-01-01_to_2026-01-01.md").exists())
+            self.assertEqual(list(root.rglob("*.tmp")), [])
+
+    def test_advisory_lock_serializes_concurrent_rotations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="glr-flock-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-01-01 - Entry 1\n- Body 1.\n\n"
+                "### 2026-01-02 - Entry 2\n- Body 2.\n\n"
+                "### 2026-01-03 - Entry 3\n- Body 3.\n\n",
+                encoding="utf-8",
+            )
+
+            # 1. Cross-process flock blocking verification on Unix platforms.
+            if sys.platform != "win32":
+                lock_path = _resolve_lock_path(root, live_path)
+                ready_file = root / "lock_ready.flag"
+                hold_sec = 0.25
+                holder_code = (
+                    "import fcntl, os, pathlib, time\n"
+                    f"lp = pathlib.Path({str(lock_path)!r})\n"
+                    "lp.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o666)\n"
+                    "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                    f"pathlib.Path({str(ready_file)!r}).write_text('ready', encoding='utf-8')\n"
+                    f"time.sleep({hold_sec})\n"
+                    "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+                    "os.close(fd)\n"
+                )
+                holder = subprocess.Popen([sys.executable, "-c", holder_code])
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not ready_file.is_file() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(ready_file.is_file())
+                    t0 = time.monotonic()
+                    rot = rotate_ledger(root, cfg, through="2026-01-01", today="2026-01-10")
+                    elapsed = time.monotonic() - t0
+                    self.assertGreaterEqual(elapsed, hold_sec * 0.6)
+                    self.assertEqual(rot.moved_records, 1)
+                finally:
+                    holder.wait(timeout=5)
+
+            # 2. Concurrent threads competing for rotation serialize cleanly without corruption.
+            outcomes: list[object] = []
+            barrier = threading.Barrier(2)
+
+            def worker() -> None:
+                barrier.wait(timeout=5)
+                try:
+                    res = rotate_ledger(root, cfg, through="2026-01-02", today="2026-01-10")
+                    outcomes.append(res)
+                except LedgerError as exc:
+                    outcomes.append(exc)
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+
+            self.assertEqual(len(outcomes), 2)
+            successes = [o for o in outcomes if not isinstance(o, LedgerError)]
+            errors = [o for o in outcomes if isinstance(o, LedgerError)]
+            self.assertEqual(len(successes), 1)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0].rule_id, "ledger.no_matching_records")
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+    def test_format_preserving_shards_jsonl_ndjson_csv_tsv_txt(self) -> None:
+        # 1. JSONL: pure valid JSON lines, zero Markdown headers/pointers, .jsonl extension preserved.
+        with tempfile.TemporaryDirectory(prefix="glr-jsonl-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="logs/events.jsonl",
+                archive_dir="logs",
+                archive_prefix="events",
+                frozen_manifest="logs/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            rows = [
+                {"date": "2026-01-05", "id": "e1", "msg": "boot"},
+                {"timestamp": "2026-01-19T14:30:00Z", "id": "e2", "msg": "deploy"},
+                {"date": "2026-02-02", "id": "e3", "msg": "steady"},
+            ]
+            live_path.write_text(
+                "".join(json.dumps(r) + "\n" for r in rows),
+                encoding="utf-8",
+            )
+
+            plan = plan_rotation(root, cfg, today="2026-02-10")
+            self.assertEqual(plan.total_records, 3)
+            self.assertEqual(plan.recommended_through, "2026-02-02")
+
+            rot = rotate_ledger(root, cfg, month="2026-01", today="2026-02-10")
+            self.assertEqual(rot.shard_path, "logs/events_2026-01.jsonl")
+            self.assertEqual(rot.moved_records, 2)
+            self.assertEqual(rot.retained_records, 1)
+
+            shard_text = (root / rot.shard_path).read_text(encoding="utf-8")
+            live_after = live_path.read_text(encoding="utf-8")
+            self.assertNotIn("# Frozen Ledger Shard:", shard_text)
+            self.assertNotIn("<!-- ledger:", shard_text)
+            self.assertNotIn("- Frozen shard:", live_after)
+
+            shard_parsed = [json.loads(ln) for ln in shard_text.splitlines()]
+            live_parsed = [json.loads(ln) for ln in live_after.splitlines()]
+            self.assertEqual(shard_parsed, rows[:2])
+            self.assertEqual(live_parsed, rows[2:])
+            rep = verify_repository(root, cfg)
+            self.assertTrue(rep.ok, rep.format_text())
+
+        # 2. NDJSON: preserves .ndjson extension and pure JSON lines.
+        with tempfile.TemporaryDirectory(prefix="glr-ndjson-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="logs/stream.ndjson",
+                archive_dir="logs",
+                archive_prefix="stream",
+                frozen_manifest="logs/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                '{"created_at": "2026-01-01T00:00:00Z", "k": 1}\n'
+                '{"created_at": "2026-01-02T00:00:00Z", "k": 2}\n',
+                encoding="utf-8",
+            )
+            rot = rotate_ledger(root, cfg, through="2026-01-01", today="2026-01-10")
+            self.assertEqual(rot.shard_path, "logs/stream_2026-01-01_to_2026-01-01.ndjson")
+            shard_lines = (root / rot.shard_path).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                [json.loads(ln) for ln in shard_lines],
+                [{"created_at": "2026-01-01T00:00:00Z", "k": 1}],
+            )
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+        # 3. CSV: preserves exact header row in both frozen shard and retained live ledger, including
+        #    RFC 4180 multi-line quoted cells.
+        with tempfile.TemporaryDirectory(prefix="glr-csv-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="metrics/runs.csv",
+                archive_dir="metrics",
+                archive_prefix="runs",
+                frozen_manifest="metrics/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                "date,service,notes\n"
+                '2026-01-01,auth,"enabled pkce,\nwith rollover"\n'
+                "2026-01-02,cache,tuned ttl\n"
+                "2026-01-03,queue,added dlq\n",
+                encoding="utf-8",
+            )
+            rot = rotate_ledger(root, cfg, through="2026-01-02", today="2026-01-10")
+            self.assertEqual(rot.shard_path, "metrics/runs_2026-01-01_to_2026-01-02.csv")
+            self.assertEqual(rot.moved_records, 2)
+            self.assertEqual(rot.retained_records, 1)
+
+            shard_text = (root / rot.shard_path).read_text(encoding="utf-8")
+            live_after = live_path.read_text(encoding="utf-8")
+            self.assertNotIn("# Frozen Ledger Shard:", shard_text)
+            self.assertNotIn("- Frozen shard:", live_after)
+
+            shard_rows = list(csv.reader(io.StringIO(shard_text)))
+            live_rows = list(csv.reader(io.StringIO(live_after)))
+            self.assertEqual(
+                shard_rows,
+                [
+                    ["date", "service", "notes"],
+                    ["2026-01-01", "auth", "enabled pkce,\nwith rollover"],
+                    ["2026-01-02", "cache", "tuned ttl"],
+                ],
+            )
+            self.assertEqual(
+                live_rows,
+                [
+                    ["date", "service", "notes"],
+                    ["2026-01-03", "queue", "added dlq"],
+                ],
+            )
+            rep = verify_repository(root, cfg)
+            self.assertTrue(rep.ok, rep.format_text())
+
+        # 4. TSV: preserves .tsv extension and exact tab-delimited header row in shard and live file.
+        with tempfile.TemporaryDirectory(prefix="glr-tsv-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="metrics/audit.tsv",
+                archive_dir="metrics",
+                archive_prefix="audit",
+                frozen_manifest="metrics/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                "date\tactor\taction\n"
+                "2026-01-01\talice\tinit\n"
+                "2026-01-02\tbob\trotate\n",
+                encoding="utf-8",
+            )
+            rot = rotate_ledger(root, cfg, through="2026-01-01", today="2026-01-10")
+            self.assertEqual(rot.shard_path, "metrics/audit_2026-01-01_to_2026-01-01.tsv")
+            shard_tsv_text = (root / rot.shard_path).read_text(encoding="utf-8")
+            shard_rows = list(csv.reader(io.StringIO(shard_tsv_text), delimiter="\t"))
+            live_rows = list(csv.reader(io.StringIO(live_path.read_text(encoding="utf-8")), delimiter="\t"))
+            self.assertEqual(shard_rows, [["date", "actor", "action"], ["2026-01-01", "alice", "init"]])
+            self.assertEqual(live_rows, [["date", "actor", "action"], ["2026-01-02", "bob", "rotate"]])
+            self.assertTrue(verify_repository(root, cfg).ok)
+
+        # 5. Plain text (.txt): preserves .txt extension and emits text/Markdown archive header.
+        with tempfile.TemporaryDirectory(prefix="glr-txt-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(
+                live_ledger="logs/journal.txt",
+                archive_dir="logs",
+                archive_prefix="journal",
+                frozen_manifest="logs/ledger_frozen.toml",
+                max_live_lines=100,
+            )
+            live_path = root / cfg.live_ledger
+            live_path.parent.mkdir(parents=True)
+            live_path.write_text(
+                "Journal\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "2026-01-01 09:00 Boot sequence\n"
+                "2026-01-02 10:00 Warm check\n",
+                encoding="utf-8",
+            )
+            rot = rotate_ledger(root, cfg, through="2026-01-01", today="2026-01-10")
+            self.assertEqual(rot.shard_path, "logs/journal_2026-01-01_to_2026-01-01.txt")
+            txt_shard_body = (root / rot.shard_path).read_text(encoding="utf-8")
+            self.assertTrue(txt_shard_body.startswith("# Frozen Ledger Shard:"))
+            self.assertTrue(verify_repository(root, cfg).ok)
 
 
 if __name__ == "__main__":

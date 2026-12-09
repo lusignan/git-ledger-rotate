@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
 import datetime
 import hashlib
 import os
+import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+if sys.platform != "win32":
+    import fcntl
+else:
+    import msvcrt
 
 from git_ledger_rotate.config import (
     FrozenShardEntry,
@@ -27,8 +34,13 @@ from git_ledger_rotate.git_safety import (
 from git_ledger_rotate.parser import (
     DatedRecord,
     ParsedLedger,
+    check_markdown_contiguity,
+    check_structured_format,
     check_unfinished_period,
+    extract_record_uids,
     get_today_local,
+    ledger_extension,
+    ledger_format,
     parse_ledger,
     scan_shard_headers,
     split_for_rotation,
@@ -343,14 +355,18 @@ def plan_rotation(
         safe_unmerged_branches=(),
     )
     has_unmerged = bool(branch_snap.branches)
+    pointer_line_delta = 0 if ledger_format(effective_cfg.live_ledger) in ("jsonl", "csv", "tsv") else 1
 
     for day, split_idx, first_retained_hdr in cutoff_specs:
         moved_lines = prefix_lines[split_idx] - prefix_sentinel_occurrences[split_idx]
         retained_record_lines = total_record_lines - prefix_lines[split_idx]
         extracted_sentinel_count = prefix_distinct_sentinels[split_idx]
-        # +1 accounts for the newly inserted '- Frozen shard: ...' pointer bullet line.
         retained_lines = (
-            preamble_count + 1 + extracted_sentinel_count + non_sentinel_pre_count + retained_record_lines
+            preamble_count
+            + pointer_line_delta
+            + extracted_sentinel_count
+            + non_sentinel_pre_count
+            + retained_record_lines
         )
         ooo_retained = bisect.bisect_right(sorted_record_dates, day) - split_idx
         if has_unmerged:
@@ -455,6 +471,84 @@ def _restore_file_atomically(target: Path, data: bytes) -> None:
     os.replace(tmp_restore, target)
 
 
+def _resolve_lock_path(root: Path, live_path: Path) -> Path:
+    """Resolve advisory rotation lockfile path under .git/ when available, else ledger parent."""
+    path_digest = hashlib.sha256(live_path.resolve().as_posix().encode("utf-8")).hexdigest()[:12]
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        return dot_git / f"git-ledger-rotate-{path_digest}.lock"
+    if dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8")
+        except OSError:
+            content = ""
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.lower().startswith("gitdir:"):
+                raw_gitdir = stripped.split(":", 1)[1].strip()
+                if raw_gitdir:
+                    gitdir = Path(raw_gitdir)
+                    if not gitdir.is_absolute():
+                        gitdir = (root / gitdir).resolve()
+                    else:
+                        gitdir = gitdir.resolve()
+                    if gitdir.is_dir():
+                        return gitdir / f"git-ledger-rotate-{path_digest}.lock"
+                break
+    return live_path.parent / f".{live_path.name}.lock"
+
+
+@contextlib.contextmanager
+def _rotation_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory lock around ledger rotation and release cleanly on exit."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    locked = False
+    try:
+        if sys.platform != "win32":
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        else:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            locked = True
+        yield
+    finally:
+        try:
+            if locked:
+                if sys.platform != "win32":
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+
+
+def _verify_live_cas(live_path: Path, expected_sha256: str, live_rel: str) -> None:
+    """Re-read live ledger and abort with concurrent_modification_detected if SHA-256 drifted."""
+    try:
+        current_bytes = live_path.read_bytes()
+    except OSError as exc:
+        raise LedgerError(
+            f"Live ledger '{live_rel}' became unreadable or was removed concurrently during "
+            f"rotation: {exc}",
+            exit_code=2,
+            rule_id="ledger.concurrent_modification_detected",
+        ) from exc
+    actual_sha256 = hashlib.sha256(current_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        raise LedgerError(
+            f"Concurrent modification detected on live ledger '{live_rel}' during rotation "
+            f"(initial sha256={expected_sha256[:12]}, current sha256={actual_sha256[:12]}). "
+            "Aborting without overwriting so concurrent appends are preserved; re-run rotation.",
+            exit_code=2,
+            rule_id="ledger.concurrent_modification_detected",
+        )
+
+
 def rotate_ledger(
     root: Path,
     cfg: LedgerConfig | None = None,
@@ -497,9 +591,72 @@ def rotate_ledger(
             rule_id="ledger.missing_live_ledger",
         )
 
+    lock_path = _resolve_lock_path(root, live_path)
+    with _rotation_lock(lock_path):
+        return _rotate_ledger_locked(
+            root=root,
+            effective_cfg=effective_cfg,
+            live_path=live_path,
+            valid_through=valid_through,
+            valid_month=valid_month,
+            today_local=today_local,
+            allow_today=allow_today,
+            ignore_worktrees=ignore_worktrees,
+            now_utc=now_utc,
+            _replace_fn=_replace_fn,
+        )
+
+
+def _rotate_ledger_locked(
+    *,
+    root: Path,
+    effective_cfg: LedgerConfig,
+    live_path: Path,
+    valid_through: str | None,
+    valid_month: str | None,
+    today_local: str,
+    allow_today: bool,
+    ignore_worktrees: bool,
+    now_utc: str | None,
+    _replace_fn: Callable[[Path, Path], None],
+) -> RotationResult:
+    if not live_path.is_file():
+        raise LedgerError(
+            f"Live ledger file does not exist: {effective_cfg.live_ledger}",
+            exit_code=2,
+            rule_id="ledger.missing_live_ledger",
+        )
+
     orig_live_bytes = live_path.read_bytes()
+    initial_live_sha256 = hashlib.sha256(orig_live_bytes).hexdigest()
     live_text = orig_live_bytes.decode("utf-8")
     live_lines_before = len(live_text.splitlines())
+
+    fmt = ledger_format(effective_cfg.live_ledger)
+    ext = ledger_extension(effective_cfg.live_ledger)
+    is_structured = fmt in ("jsonl", "csv", "tsv")
+
+    if is_structured:
+        struct_issues = check_structured_format(live_text, fmt)
+        if struct_issues:
+            _code, msg = struct_issues[0]
+            raise LedgerError(
+                f"Refusing to rotate malformed {fmt.upper()} live ledger "
+                f"'{effective_cfg.live_ledger}': {msg}",
+                exit_code=2,
+                rule_id="ledger.invalid_shard_format",
+            )
+    else:
+        contiguity_issues, _live_uids = check_markdown_contiguity(live_text, effective_cfg)
+        if contiguity_issues:
+            issue_code, msg = contiguity_issues[0]
+            raise LedgerError(
+                f"Refusing to rotate live ledger '{effective_cfg.live_ledger}' with record "
+                f"contiguity error: {msg}",
+                exit_code=2,
+                rule_id=f"ledger.{issue_code}",
+            )
+
     parsed = parse_ledger(live_text, effective_cfg)
     if not parsed.records:
         raise LedgerError(
@@ -557,9 +714,9 @@ def rotate_ledger(
         )
 
     if valid_month is not None:
-        shard_name = f"{effective_cfg.archive_prefix}_{valid_month}.md"
+        shard_name = f"{effective_cfg.archive_prefix}_{valid_month}{ext}"
     else:
-        shard_name = f"{effective_cfg.archive_prefix}_{first_day}_to_{last_day}.md"
+        shard_name = f"{effective_cfg.archive_prefix}_{first_day}_to_{last_day}{ext}"
     shard_rel_path = (
         shard_name
         if effective_cfg.archive_dir in ("", ".")
@@ -602,6 +759,10 @@ def rotate_ledger(
 
     if existing_entries:
         moved_hdrs = {rec.raw_lines[0].rstrip("\r\n") for rec in moved_records}
+        moved_uids: set[str] = set()
+        if not is_structured:
+            for rec in moved_records:
+                moved_uids.update(extract_record_uids(rec.raw_lines))
         valid_date_cache: dict[str, bool] = {}
         for prev in existing_entries:
             prev_file = root / prev.path
@@ -620,6 +781,20 @@ def rotate_ledger(
                         exit_code=2,
                         rule_id="ledger.overlapping_shard_dates",
                     )
+            if moved_uids and "ledger-uid" in prev_text:
+                _prev_issues, prev_uids = check_markdown_contiguity(
+                    prev_text,
+                    effective_cfg,
+                    is_shard=True,
+                )
+                for uid in sorted(moved_uids):
+                    if uid in prev_uids:
+                        raise LedgerError(
+                            f"Proposed rotation duplicates ledger UID {uid!r} already sealed in "
+                            f"'{prev.path}':{prev_uids[uid]}.",
+                            exit_code=2,
+                            rule_id="ledger.overlapping_shard_dates",
+                        )
 
     split_result = split_for_rotation(parsed, split_idx, effective_cfg)
 
@@ -661,41 +836,63 @@ def rotate_ledger(
         else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
 
-    shard_header_parts: list[str] = [
-        f"# Frozen Ledger Shard: {effective_cfg.archive_prefix} [{first_day} .. {last_day}]\n",
-        "\n",
-        f"Archived unchanged from `{effective_cfg.live_ledger}` (`frozen_at = {frozen_at_iso}`).\n",
-        f"Immutable once sealed in `{effective_cfg.frozen_manifest}`; "
-        f"append corrections to `{effective_cfg.live_ledger}`.\n",
-        "\n",
-    ]
-    if effective_cfg.records_start_marker:
-        shard_header_parts.append(f"{effective_cfg.records_start_marker}\n")
-
-    shard_text = "".join(shard_header_parts) + "".join(split_result.shard_record_lines)
-    shard_bytes = shard_text.encode("utf-8")
-    shard_sha256 = hashlib.sha256(shard_bytes).hexdigest()
-    shard_lines = len(shard_text.splitlines())
-
-    pointer_line = (
-        f"- Frozen shard: {shard_rel_path} "
-        f"({first_day}.. {last_day}, sha256={shard_sha256[:12]}...)\n"
-    )
-    if parsed.has_marker:
-        new_preamble = [
-            *parsed.preamble_lines[:-1],
-            pointer_line,
-            parsed.preamble_lines[-1],
-        ]
+    if fmt == "jsonl":
+        shard_text = "".join(split_result.shard_record_lines)
+        shard_bytes = shard_text.encode("utf-8")
+        shard_sha256 = hashlib.sha256(shard_bytes).hexdigest()
+        shard_lines = len(shard_text.splitlines())
+        new_live_text = (
+            "".join(parsed.preamble_lines)
+            + "".join(split_result.live_pre_record_lines)
+            + "".join(split_result.live_retained_lines)
+        )
+    elif fmt in ("csv", "tsv"):
+        shard_text = "".join(parsed.preamble_lines) + "".join(split_result.shard_record_lines)
+        shard_bytes = shard_text.encode("utf-8")
+        shard_sha256 = hashlib.sha256(shard_bytes).hexdigest()
+        shard_lines = len(shard_text.splitlines())
+        new_live_text = (
+            "".join(parsed.preamble_lines)
+            + "".join(split_result.live_pre_record_lines)
+            + "".join(split_result.live_retained_lines)
+        )
     else:
-        new_preamble = [*parsed.preamble_lines, pointer_line]
+        shard_header_parts: list[str] = [
+            f"# Frozen Ledger Shard: {effective_cfg.archive_prefix} [{first_day} .. {last_day}]\n",
+            "\n",
+            f"Archived unchanged from `{effective_cfg.live_ledger}` (`frozen_at = {frozen_at_iso}`).\n",
+            f"Immutable once sealed in `{effective_cfg.frozen_manifest}`; "
+            f"append corrections to `{effective_cfg.live_ledger}`.\n",
+            "\n",
+        ]
+        if effective_cfg.records_start_marker:
+            shard_header_parts.append(f"{effective_cfg.records_start_marker}\n")
 
-    new_live_text = (
-        "".join(new_preamble)
-        + "".join(split_result.extracted_sentinels)
-        + "".join(split_result.live_pre_record_lines)
-        + "".join(split_result.live_retained_lines)
-    )
+        shard_text = "".join(shard_header_parts) + "".join(split_result.shard_record_lines)
+        shard_bytes = shard_text.encode("utf-8")
+        shard_sha256 = hashlib.sha256(shard_bytes).hexdigest()
+        shard_lines = len(shard_text.splitlines())
+
+        pointer_line = (
+            f"- Frozen shard: {shard_rel_path} "
+            f"({first_day}.. {last_day}, sha256={shard_sha256[:12]}...)\n"
+        )
+        if parsed.has_marker:
+            new_preamble = [
+                *parsed.preamble_lines[:-1],
+                pointer_line,
+                parsed.preamble_lines[-1],
+            ]
+        else:
+            new_preamble = [*parsed.preamble_lines, pointer_line]
+
+        new_live_text = (
+            "".join(new_preamble)
+            + "".join(split_result.extracted_sentinels)
+            + "".join(split_result.live_pre_record_lines)
+            + "".join(split_result.live_retained_lines)
+        )
+
     new_live_bytes = new_live_text.encode("utf-8")
     live_lines_after = len(new_live_text.splitlines())
 
@@ -724,6 +921,9 @@ def rotate_ledger(
         tmp_manifest = _write_sibling_temp(manifest_path, new_manifest_bytes)
         tmp_live = _write_sibling_temp(live_path, new_live_bytes)
 
+        # CAS check #1: verify live ledger did not change during git safety scan & staging.
+        _verify_live_cas(live_path, initial_live_sha256, effective_cfg.live_ledger)
+
         _replace_fn(tmp_shard, shard_path)
         shard_committed = True
         tmp_shard = None
@@ -731,6 +931,9 @@ def rotate_ledger(
         _replace_fn(tmp_manifest, manifest_path)
         manifest_committed = True
         tmp_manifest = None
+
+        # CAS check #2: re-verify live ledger SHA-256 immediately before replacing it.
+        _verify_live_cas(live_path, initial_live_sha256, effective_cfg.live_ledger)
 
         _replace_fn(tmp_live, live_path)
         live_committed = True
