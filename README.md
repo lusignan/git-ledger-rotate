@@ -25,13 +25,13 @@ Rotating append-only Markdown decision or experiment ledgers configured with `.g
 
 Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines + 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` (`32` unit tests, `7,657` `src/` LOC, `mypy --strict` across `10` modules, **`0` LLM tokens**):
 
-| Operation | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) |
+| Operation | Samples | Median (p50, ms) | p95 (ms) | p99 (ms) | Max (ms) |
 |---|---:|---:|---:|---:|---:|
-| `parse_ledger` (10k lines) | 25 | 2.313 | 2.370 | 2.381 | 2.383 |
-| `plan_rotation` (10k lines) | 25 | 2.743 | 2.807 | 2.906 | 2.938 |
-| `verify_repository` (10k lines + 24 shards) | 25 | 7.067 | 7.189 | 7.193 | 7.194 |
-| `search_ledgers` (10k lines + 24 shards) | 25 | 1.835 | 1.871 | 1.900 | 1.909 |
-| `decide_hook` (`PreToolUse` shard deny) | 25 | 0.649 | 0.680 | 0.686 | 0.688 |
+| Parse ledger (10k lines) | 25 | 2.313 | 2.370 | 2.381 | 2.383 |
+| Plan rotation (10k lines) | 25 | 2.743 | 2.807 | 2.906 | 2.938 |
+| Verify repo + 24 shards | 25 | 7.067 | 7.189 | 7.193 | 7.194 |
+| Search live + 24 shards | 25 | 1.835 | 1.871 | 1.900 | 1.909 |
+| Hook guard decision (`PreToolUse` shard deny) | 25 | 0.649 | 0.680 | 0.686 | 0.688 |
 
 ---
 
@@ -116,7 +116,7 @@ Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) 
 | `git-ledger-rotate plan` (alias `--plan`) | Dry-run analysis of finished cutoffs, line counts, and Git branch hazards | `0` ok, `2` config/ledger error |
 | `git-ledger-rotate rotate --through YYYY-MM-DD` | Atomically archive contiguous head records dated `<= YYYY-MM-DD` into `<prefix>_YYYY-MM-DD_to_YYYY-MM-DD.md` | `0` ok, `2` safety/precondition refusal |
 | `git-ledger-rotate rotate --month YYYY-MM` | Atomically archive earliest finished calendar month `YYYY-MM` (including remainder-of-month splits after an earlier intra-month `--through` shard) into `<prefix>_YYYY-MM.md` | `0` ok, `2` safety/precondition refusal |
-| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds/chronology (allowing `span_start == prev_end` boundary handoffs with disjoint headers), resurrection checks, pointer sync, unlisted shards, sentinels, and `max_live_lines` | `0` ok, `1` verify failure, `2` config error |
+| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds and chronology (allowing boundary handoffs where a shard starts on the prior shard's end date with disjoint headers), resurrection checks, pointer sync, unlisted shards, sentinels, and live line caps (`max_live_lines`) | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate pre-commit` (alias `--pre-commit`) | Run `verify` plus `HEAD` frozen-manifest immutability check | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate search PATTERN` | Search dated records chronologically across all sealed shards and the live ledger (`--regex`, `-i`/`--ignore-case`, `--since`, `--until`) | `0` ok, `2` invalid pattern/range/manifest or missing shard |
 
@@ -186,7 +186,7 @@ PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-
 
 ## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
+| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) & Tests |
 |---|---|---|---|
 | [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
