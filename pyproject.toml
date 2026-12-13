@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "git-ledger-rotate"
-version = "0.2.0"
+version = "0.2.1"
 description = "Lossless Git merge=union Markdown ledger rotation preserving unmerged branch anchors with atomic 3-file swaps & SHA-256 shard seals"
 readme = "README.md"
 license = { text = "MIT" }
@@ -18,8 +18,8 @@ keywords = [
   "audit-log",
   "ledger",
   "claude-code",
-  "gemini-cli",
   "antigravity",
+  "gemini-cli",
   "zero-dependencies",
   "developer-tools",
 ]

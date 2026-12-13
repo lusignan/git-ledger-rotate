@@ -4,7 +4,7 @@
 
 # Git Ledger Rotate
 
-Rotating append-only Markdown decision or experiment ledgers configured with `.gitattributes` `merge=union` silently resurrects archived records whenever an open agent worktree or unmerged branch merges back into `main`. **`git-ledger-rotate`** is a zero-dependency Python 3.9+ stdlib CLI, `pre-commit` verifier, and `PreToolUse` / `BeforeTool` guard that preserves `<merge-base(HEAD, B)>` anchor records across active worktrees and branches, rotates via atomic 3-file swaps, and seals frozen shards under SHA-256 manifests at **`0.649 ms` hook p50** and **`0` LLM tokens**.
+Rotating append-only Markdown decision or experiment ledgers configured with `.gitattributes` `merge=union` silently resurrects archived records whenever an open agent worktree or unmerged branch merges back into `main`. **`git-ledger-rotate`** (`v0.2.1`) is a zero-dependency Python 3.9+ stdlib CLI, `pre-commit` verifier, and `PreToolUse` / `BeforeTool` guard that preserves `<merge-base(HEAD, B)>` anchor records across active worktrees and branches, rotates via atomic 3-file swaps, and seals frozen shards under SHA-256 manifests at **`2.766 ms` repository verify p50** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/git-ledger-rotate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/git-ledger-rotate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -21,17 +21,16 @@ Rotating append-only Markdown decision or experiment ledgers configured with `.g
 
 ---
 
-## Benchmarks & Runtime Overhead
+## Benchmarks and runtime overhead
 
-Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines + 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` (`32` unit tests, `7,657` `src/` LOC, `mypy --strict` across `10` modules, **`0` LLM tokens**):
+Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines and 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` for `git-ledger-rotate v0.2.1` (`33` unit tests, `7,695` canonical `src/git_ledger_rotate/` lines of code (LOC), `mypy --strict` across `10` modules, **`0` LLM tokens**):
 
-| Operation | Samples | Median (p50, ms) | p95 (ms) | p99 (ms) | Max (ms) |
-|---|---:|---:|---:|---:|---:|
-| Parse ledger (10k lines) | 25 | 2.313 | 2.370 | 2.381 | 2.383 |
-| Plan rotation (10k lines) | 25 | 2.743 | 2.807 | 2.906 | 2.938 |
-| Verify repo + 24 shards | 25 | 7.067 | 7.189 | 7.193 | 7.194 |
-| Search live + 24 shards | 25 | 1.835 | 1.871 | 1.900 | 1.909 |
-| Hook guard decision (`PreToolUse` shard deny) | 25 | 0.649 | 0.680 | 0.686 | 0.688 |
+| Benchmark Scope | Samples | Median (p50, ms) | p99 (ms) | Gate Threshold | LLM Tokens |
+|---|---:|---:|---:|---|---:|
+| Full repository and 24-shard SHA-256 verification (`verify_repository`) | 25 | 2.766 | 2.918 | `<= 15.0 ms` p50 / `<= 75.0 ms` p99 (PASS) | 0 |
+| Worst operation across all 5 benchmarked paths | 25 | 2.782 | 2.959 | `<= 15.0 ms` p50 / `<= 75.0 ms` p99 (PASS) | 0 |
+
+*Scope: measured on `Python 3.14.3` (`Darwin arm64`) with `10,000` live ledger lines and `24` sealed frozen shards (`25` warm samples per operation, `0` LLM tokens). The five benchmarked paths cover live-ledger parsing, dry-run rotation planning, full repository and shard verification, cross-shard search, and `PreToolUse` frozen-shard denial.*
 
 ---
 
@@ -116,7 +115,7 @@ Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) 
 | `git-ledger-rotate plan` (alias `--plan`) | Dry-run analysis of finished cutoffs, line counts, and Git branch hazards | `0` ok, `2` config/ledger error |
 | `git-ledger-rotate rotate --through YYYY-MM-DD` | Atomically archive contiguous head records dated `<= YYYY-MM-DD` into `<prefix>_YYYY-MM-DD_to_YYYY-MM-DD.md` | `0` ok, `2` safety/precondition refusal |
 | `git-ledger-rotate rotate --month YYYY-MM` | Atomically archive earliest finished calendar month `YYYY-MM` (including remainder-of-month splits after an earlier intra-month `--through` shard) into `<prefix>_YYYY-MM.md` | `0` ok, `2` safety/precondition refusal |
-| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds and chronology (allowing boundary handoffs where a shard starts on the prior shard's end date with disjoint headers), resurrection checks, pointer sync, unlisted shards, sentinels, and live line caps (`max_live_lines`) | `0` ok, `1` verify failure, `2` config error |
+| `git-ledger-rotate verify` | Verify frozen shard SHA-256 digests, date bounds and chronology (allowing boundary handoffs where a shard starts on the prior shard's end date with disjoint headers), resurrection checks, pointer sync, unlisted shards, sentinels, live line caps (`max_live_lines`), and `HEAD`-digest-verified historical frozen-shard `interleaved_record` grandfathering under `grandfathered_issues` in `--json` | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate pre-commit` (alias `--pre-commit`) | Run `verify` plus `HEAD` frozen-manifest immutability check | `0` ok, `1` verify failure, `2` config error |
 | `git-ledger-rotate search PATTERN` | Search dated records chronologically across all sealed shards and the live ledger (`--regex`, `-i`/`--ignore-case`, `--since`, `--until`) | `0` ok, `2` invalid pattern/range/manifest or missing shard |
 
@@ -162,9 +161,11 @@ flowchart TD
 - Denies direct mutations to `ledger_frozen.toml` (`rule_id = "ledger.frozen_manifest_immutable"`) and any sealed shard listed in it (`rule_id = "ledger.frozen_shard_immutable"`)
 - Emits a non-blocking advisory warning when `live_ledger` reaches `advisory_warn_fraction * max_live_lines` or exceeds `max_live_lines` (`rule_id = "ledger.live_line_cap_advisory"`)
 - When `enforce_pre_merge_anchor_check` is `true`, inspects shell commands (`Bash`, `run_command`, `run_shell_command`) for `git merge` invocations whose target branch lacks the retained anchor and denies with a safe recovery recipe (`rule_id = "ledger.pre_merge_anchor_missing"`)
-- Stays lean on benign non-ledger tool calls (non-mutation tools, non-merge shell commands, and `PostToolUse`/`AfterTool` events exit via a zero-import stdlib fast path) and fails open on malformed JSON or configuration errors (`{}` for Claude Code and Gemini CLI, `{"decision": "allow"}` for Antigravity)
+- Stays lean on benign non-ledger tool calls (non-mutation tools, non-merge shell commands, and `PostToolUse`/`AfterTool` events exit via a zero-import stdlib fast path) and fails open on malformed JSON or configuration errors (`{}` for Claude Code, `{"decision": "allow"}` for Google Antigravity, and `{}` for Gemini CLI)
 
-Verification issue codes reported by `verify` and `pre-commit`: `invalid_manifest`, `duplicate_shard`, `missing_shard`, `sha256_mismatch`, `shard_date_mismatch`, `overlapping_shard_dates`, `unlisted_shard`, `manifest_tampered`, `missing_live_ledger`, `missing_shard_pointer`, `orphan_shard_pointer`, `resurrected_sealed_record`, `missing_sentinel`, and `line_cap_exceeded`.
+Verification issue codes reported by `verify` and `pre-commit`: `invalid_manifest`, `duplicate_shard`, `missing_shard`, `sha256_mismatch`, `shard_date_mismatch`, `overlapping_shard_dates`, `unlisted_shard`, `manifest_tampered`, `missing_live_ledger`, `missing_shard_pointer`, `orphan_shard_pointer`, `resurrected_sealed_record`, `broken_record_block`, `interleaved_record`, `missing_sentinel`, and `line_cap_exceeded`.
+
+In `v0.2.1`, when a non-duplicate frozen shard listed in `ledger_frozen.toml` has an on-disk SHA-256 matching both the working-tree and `HEAD` sealed `sha256` digest, historical post-seal `interleaved_record` contiguity findings on that immutable shard are grandfathered under the non-blocking `grandfathered_issues` array in `--json` (exiting `0` with `ok: true` and empty `issues`). Fail-closed SHA-256 seal integrity (`sha256_mismatch`), `HEAD` manifest immutability (`manifest_tampered`), conflict-marker blocks (`broken_record_block`), unlisted or duplicate shards, and all live-ledger contiguity, sentinel, and line-cap checks remain strictly enforced.
 
 Note on intra-month splits and remainder shards: a repository may rotate an intra-month slice with `--through 2026-11-11` (`<prefix>_2026-11-01_to_2026-11-11.md`) and later seal the remainder of that month with `--month 2026-11` (`<prefix>_2026-11.md`). Both `rotate` and `verify` permit consecutive shards sharing a single boundary date (`span_start == prev_end`, e.g., a late-merged `2026-11-11` entry) if and only if their record header lines are strictly disjoint, while rejecting interior overlaps (`span_start < prev_end`), reversed chronology (`span_start < prev_start`), and cross-shard duplicate record headers as `overlapping_shard_dates`.
 
@@ -184,15 +185,18 @@ PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-
 
 ---
 
-## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
+## Composable control-plane suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) & Tests |
-|---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `94` tests |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
-| **[`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate)** | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
+All five packages under [`github.com/lusignan`](https://github.com/lusignan) total **`73,260` canonical `src/` LOC**, **`61` `.py` modules**, and **`493` unit tests** with zero external runtime dependencies and `0` LLM tokens:
+
+| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Canonical `src/` Size | Median Latency (p50) and Tests |
+|---|---|---|---|---|
+| [`eutectic`](https://github.com/lusignan/eutectic) (`v0.4.1`) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, Turn-1 delta worker horizons, read/test sandboxes, isolated Abstract Syntax Tree (AST) diff audits, and JSON Lines (JSONL) replay | `26,410` LOC (`+530` shim), `18` modules | `0.292 ms` warm router (`2.455 ms` 5-stage C-shim CLI), `224` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`v0.2.1`) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard, and isolated `git worktree` trial merges | `10,347` LOC, `9` modules | `2.227 ms` warm 3-module p50, `57` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) (`v0.3.1`) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, entity- and metric-scoped numeric lineage, `git reset`-proof multi-trial hurdles, scientific loop, harvester PDF title guards, and 15-check Git eval auditing | `18,576` LOC, `15` modules | `0.594 ms` warm `decide()` p50, `116` tests |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) (`v0.2.2`) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU and RAM lease broker, `live-rss` and `lifetime-peak-sum` Resident Set Size (RSS) watchdog, SHA-256 preflight gate with dry-run exemptions, role- and workload-aware loop breaker, trial/discard stall breaker, and worktree port isolation | `10,232` LOC, `9` modules | `0.182 ms` warm `decide()` p50, `63` tests |
+| **[`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate)** (`v0.2.1`) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks, `HEAD`-verified shard grandfathering, and SHA-256 frozen-shard seals | `7,695` LOC, `10` modules | `2.766 ms` repository verify p50, `33` tests |
+| **Suite total (5 packages)** | **Full agent lifecycle** | **Zero-dependency Python 3.9+ stdlib control planes across Claude Code, Google Antigravity, Gemini CLI** | **`73,260` LOC, `61` modules** | **`493` unit tests** |
 
 ---
 

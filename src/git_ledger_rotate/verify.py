@@ -34,6 +34,7 @@ from git_ledger_rotate.parser import (
 
 _POINTER_BULLET_RE = re.compile(r"^\s*-\s+Frozen shard:\s+`?([^\s`(]+)`?(?:\s+\(|$)")
 _FROZEN_SHARD_RE = re.compile(r"Frozen shard:")
+_GRANDFATHERABLE_SEALED_SHARD_CODES: frozenset[str] = frozenset({"interleaved_record"})
 
 
 @functools.lru_cache(maxsize=32)
@@ -79,6 +80,7 @@ class VerifyReport:
     live_lines: int
     max_live_lines: int
     issues: tuple[VerifyIssue, ...]
+    grandfathered_issues: tuple[VerifyIssue, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +89,7 @@ class VerifyReport:
             "live_lines": self.live_lines,
             "max_live_lines": self.max_live_lines,
             "issues": [issue.to_dict() for issue in self.issues],
+            "grandfathered_issues": [issue.to_dict() for issue in self.grandfathered_issues],
         }
 
     def format_text(self) -> str:
@@ -354,6 +357,27 @@ def verify_repository(
     """Verify frozen manifest SHA-256 hashes, unlisted shards, sentinels, and live line cap."""
     effective_cfg = cfg if cfg is not None else load_config(root)
     issues: list[VerifyIssue] = []
+    grandfathered_issues: list[VerifyIssue] = []
+
+    head_manifest_loaded = False
+    head_manifest_text: str | None = None
+    head_entries: tuple[FrozenShardEntry, ...] = ()
+    head_sha_by_path: dict[str, str] = {}
+
+    def _load_head_manifest() -> None:
+        nonlocal head_manifest_loaded, head_manifest_text, head_entries
+        if head_manifest_loaded:
+            return
+        head_manifest_loaded = True
+        head_manifest_text = _read_git_head_file(root, effective_cfg.frozen_manifest)
+        if head_manifest_text is not None:
+            try:
+                head_entries = parse_frozen_manifest(head_manifest_text)
+            except LedgerError:
+                head_entries = ()
+            else:
+                for head_entry in head_entries:
+                    head_sha_by_path.setdefault(head_entry.path, head_entry.sha256)
 
     root_str = os.fspath(root)
     manifest_file_str = os.path.join(root_str, effective_cfg.frozen_manifest)
@@ -469,7 +493,8 @@ def verify_repository(
             continue
 
         actual_sha = hashlib.sha256(shard_bytes).hexdigest()
-        if actual_sha != entry.sha256:
+        sha_matches_manifest = actual_sha == entry.sha256
+        if not sha_matches_manifest:
             issues.append(
                 VerifyIssue(
                     code="sha256_mismatch",
@@ -501,8 +526,24 @@ def verify_repository(
                 precomputed_header_offsets=s_meta.header_offsets if s_meta is not None else None,
                 precomputed_marker_after=s_meta.marker_after if s_meta is not None else None,
             )
+            shard_grandfathered = False
+            if (
+                not is_duplicate
+                and sha_matches_manifest
+                and contiguity_issues
+                and any(
+                    code in _GRANDFATHERABLE_SEALED_SHARD_CODES
+                    for code, _msg in contiguity_issues
+                )
+            ):
+                _load_head_manifest()
+                shard_grandfathered = head_sha_by_path.get(entry.path) == actual_sha
             for code, msg in contiguity_issues:
-                issues.append(VerifyIssue(code=code, path=entry.path, message=msg))
+                issue = VerifyIssue(code=code, path=entry.path, message=msg)
+                if shard_grandfathered and code in _GRANDFATHERABLE_SEALED_SHARD_CODES:
+                    grandfathered_issues.append(issue)
+                else:
+                    issues.append(issue)
             if not is_duplicate:
                 for uid, uid_line in shard_uids.items():
                     prior_uid_origin = sealed_uids.get(uid)
@@ -651,12 +692,8 @@ def verify_repository(
 
     # 4. Enforce append-only manifest immutability against Git HEAD when requested.
     if check_git_head_immutability:
-        head_manifest_text = _read_git_head_file(root, effective_cfg.frozen_manifest)
+        _load_head_manifest()
         if head_manifest_text is not None:
-            try:
-                head_entries = parse_frozen_manifest(head_manifest_text)
-            except LedgerError:
-                head_entries = ()
             if head_entries and not manifest_present:
                 issues.append(
                     VerifyIssue(
@@ -860,4 +897,5 @@ def verify_repository(
         live_lines=live_lines,
         max_live_lines=effective_cfg.max_live_lines,
         issues=tuple(issues),
+        grandfathered_issues=tuple(grandfathered_issues),
     )

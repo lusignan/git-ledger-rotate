@@ -6,7 +6,7 @@ import json
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from git_ledger_rotate.archiver import rotate_ledger
@@ -991,6 +991,299 @@ class IntegrityAndSearchTests(unittest.TestCase):
             )
             rep_unmatched = verify_repository(root, cfg)
             self.assertTrue(any(i.code == "interleaved_record" for i in rep_unmatched.issues))
+
+    def test_grandfathered_head_sealed_shard_contiguity_vs_fail_closed_guards(self) -> None:
+        # 1. Non-Git directory (no HEAD manifest): shard interleaved_record fails closed.
+        with tempfile.TemporaryDirectory(prefix="glr-gf-nogit-") as tmp_dir:
+            root = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=200)
+            (root / cfg.archive_dir).mkdir(parents=True)
+            (root / cfg.live_ledger).write_text(
+                "# Decisions\n<!-- ledger:records -->\n<!-- ledger:sentinel -->\n"
+                "### 2026-03-01 - Live Entry\n- **Owner:** Alice\n",
+                encoding="utf-8",
+            )
+            shard_rel = "docs/decisions/decisions_2025-12.md"
+            shard_bytes = (
+                "# Frozen Ledger Shard: decisions [2025-12-01 .. 2025-12-15]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2025-12-01 - Legacy Record\n"
+                "- **Owner:** Alice\n"
+                "- **Owner:** Bob\n"
+                "### 2025-12-15 - Legacy Tail\n"
+                "- **Owner:** Carol\n"
+            ).encode("utf-8")
+            (root / shard_rel).write_bytes(shard_bytes)
+            (root / cfg.frozen_manifest).write_text(
+                serialize_frozen_manifest(
+                    [
+                        FrozenShardEntry(
+                            path=shard_rel,
+                            first_date="2025-12-01",
+                            last_date="2025-12-15",
+                            records=2,
+                            lines=8,
+                            sha256=hashlib.sha256(shard_bytes).hexdigest(),
+                            frozen_at="2026-01-01T00:00:00Z",
+                        )
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            rep_nogit = verify_repository(root, cfg)
+            self.assertFalse(rep_nogit.ok)
+            self.assertTrue(any(i.code == "interleaved_record" for i in rep_nogit.issues))
+            self.assertEqual(rep_nogit.grandfathered_issues, ())
+
+        # 2. Git repo with HEAD-sealed historical shard vs tampered, unsealed, conflict, and live failures.
+        with tempfile.TemporaryDirectory(prefix="glr-gf-git-") as tmp_dir:
+            repo = Path(tmp_dir)
+            cfg = LedgerConfig(max_live_lines=40)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Ledger Test")
+            _git(repo, "config", "user.email", "ledger-test@example.invalid")
+
+            (repo / ".agents").mkdir()
+            (repo / ".agents" / "ledger-rotate.json").write_text(
+                json.dumps({"max_live_lines": 40}),
+                encoding="utf-8",
+            )
+            (repo / cfg.archive_dir).mkdir(parents=True)
+
+            legacy_rel = "docs/decisions/decisions_2025-12.md"
+            legacy_bytes = (
+                "# Frozen Ledger Shard: decisions [2025-12-01 .. 2025-12-15]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2025-12-01 - Legacy Record\n"
+                "- **Owner:** Alice\n"
+                "- **Owner:** Bob\n"
+                "- **Rationale:** First rationale.\n"
+                "- **Rationale:** Second rationale.\n"
+                "### 2025-12-15 - Legacy Tail\n"
+                "- **Owner:** Carol\n"
+            ).encode("utf-8")
+            legacy_sha = hashlib.sha256(legacy_bytes).hexdigest()
+            (repo / legacy_rel).write_bytes(legacy_bytes)
+
+            legacy_entry = FrozenShardEntry(
+                path=legacy_rel,
+                first_date="2025-12-01",
+                last_date="2025-12-15",
+                records=2,
+                lines=10,
+                sha256=legacy_sha,
+                frozen_at="2026-01-01T00:00:00Z",
+            )
+            manifest_path = repo / cfg.frozen_manifest
+            orig_manifest_text = serialize_frozen_manifest([legacy_entry])
+            manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+            live_path = repo / cfg.live_ledger
+            orig_live_text = (
+                "# Decisions\n"
+                f"- Frozen shard: {legacy_rel} (2025-12-01.. 2025-12-15, sha256={legacy_sha[:12]}...)\n"
+                "<!-- ledger:records -->\n"
+                "<!-- ledger:sentinel -->\n"
+                "### 2026-02-01 - Clean Live Entry\n"
+                "- **Owner:** Dana\n"
+            )
+            live_path.write_text(orig_live_text, encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "Seal legacy shard")
+
+            # 2a. HEAD-matching sealed shard grandfathers interleaved_record under verify and pre-commit.
+            for check_head in (False, True):
+                rep = verify_repository(repo, cfg, check_git_head_immutability=check_head)
+                self.assertTrue(rep.ok, rep.format_text())
+                self.assertEqual(rep.issues, ())
+                self.assertEqual(len(rep.grandfathered_issues), 2)
+                self.assertTrue(
+                    all(
+                        i.code == "interleaved_record" and i.path == legacy_rel
+                        for i in rep.grandfathered_issues
+                    )
+                )
+
+            for cmd_name in ("verify", "pre-commit"):
+                buf_json = io.StringIO()
+                with redirect_stdout(buf_json):
+                    rc = cli_main([cmd_name, "--root", str(repo), "--json"])
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf_json.getvalue())
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["issues"], [])
+                self.assertEqual(len(payload["grandfathered_issues"]), 2)
+                self.assertEqual(payload["grandfathered_issues"][0]["code"], "interleaved_record")
+                self.assertEqual(payload["grandfathered_issues"][0]["path"], legacy_rel)
+
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc_txt = cli_main([cmd_name, "--root", str(repo)])
+                self.assertEqual(rc_txt, 0)
+                self.assertTrue(buf_out.getvalue().startswith("OK:"))
+                self.assertNotIn("interleaved_record", buf_out.getvalue())
+                self.assertEqual(buf_err.getvalue(), "")
+
+            # 2b. Tampering on-disk bytes of the HEAD shard fails closed (sha256_mismatch + interleaved).
+            tampered_bytes = legacy_bytes + b"- Tampered trailing line.\n"
+            (repo / legacy_rel).write_bytes(tampered_bytes)
+            for check_head in (False, True):
+                rep_tamper = verify_repository(repo, cfg, check_git_head_immutability=check_head)
+                self.assertFalse(rep_tamper.ok)
+                tamper_codes = {i.code for i in rep_tamper.issues}
+                self.assertIn("sha256_mismatch", tamper_codes)
+                self.assertIn("interleaved_record", tamper_codes)
+                self.assertEqual(rep_tamper.grandfathered_issues, ())
+
+            # 2c. Rewriting working-tree manifest sha256 to match tampered bytes still fails closed.
+            tampered_entry = FrozenShardEntry(
+                path=legacy_rel,
+                first_date="2025-12-01",
+                last_date="2025-12-15",
+                records=2,
+                lines=11,
+                sha256=hashlib.sha256(tampered_bytes).hexdigest(),
+                frozen_at="2026-01-01T00:00:00Z",
+            )
+            manifest_path.write_text(serialize_frozen_manifest([tampered_entry]), encoding="utf-8")
+            rep_wt_rewritten = verify_repository(repo, cfg, check_git_head_immutability=False)
+            self.assertFalse(rep_wt_rewritten.ok)
+            self.assertTrue(any(i.code == "interleaved_record" for i in rep_wt_rewritten.issues))
+            self.assertEqual(rep_wt_rewritten.grandfathered_issues, ())
+
+            rep_pc_rewritten = verify_repository(repo, cfg, check_git_head_immutability=True)
+            self.assertFalse(rep_pc_rewritten.ok)
+            pc_codes = {i.code for i in rep_pc_rewritten.issues}
+            self.assertIn("interleaved_record", pc_codes)
+            self.assertIn("manifest_tampered", pc_codes)
+            self.assertEqual(rep_pc_rewritten.grandfathered_issues, ())
+
+            # Restore clean HEAD shard + manifest.
+            (repo / legacy_rel).write_bytes(legacy_bytes)
+            manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+            # 2d. Unsealed future shard (not in HEAD manifest) with interleaved_record fails closed.
+            future_rel = "docs/decisions/decisions_2026-01.md"
+            future_bytes = (
+                "# Frozen Ledger Shard: decisions [2026-01-05 .. 2026-01-10]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2026-01-05 - Future Interleaved\n"
+                "- **Owner:** Eve\n"
+                "- **Owner:** Frank\n"
+                "### 2026-01-10 - Future Tail\n"
+                "- **Owner:** Grace\n"
+            ).encode("utf-8")
+            (repo / future_rel).write_bytes(future_bytes)
+            future_entry = FrozenShardEntry(
+                path=future_rel,
+                first_date="2026-01-05",
+                last_date="2026-01-10",
+                records=2,
+                lines=8,
+                sha256=hashlib.sha256(future_bytes).hexdigest(),
+                frozen_at="2026-02-01T00:00:00Z",
+            )
+            manifest_path.write_text(
+                serialize_frozen_manifest([legacy_entry, future_entry]),
+                encoding="utf-8",
+            )
+            for check_head in (False, True):
+                rep_future = verify_repository(repo, cfg, check_git_head_immutability=check_head)
+                self.assertFalse(rep_future.ok)
+                self.assertTrue(
+                    any(
+                        i.code == "interleaved_record" and i.path == future_rel
+                        for i in rep_future.issues
+                    )
+                )
+                self.assertTrue(
+                    all(i.path == legacy_rel for i in rep_future.grandfathered_issues)
+                )
+            (repo / future_rel).unlink()
+            manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+
+            # 2e. Unlisted shard on disk fails closed.
+            unlisted = repo / "docs/decisions/decisions_2026-01.md"
+            unlisted.write_text("### 2026-01-05 - Rogue\n- Body.\n", encoding="utf-8")
+            rep_unlisted = verify_repository(repo, cfg, check_git_head_immutability=True)
+            self.assertFalse(rep_unlisted.ok)
+            self.assertTrue(any(i.code == "unlisted_shard" for i in rep_unlisted.issues))
+            unlisted.unlink()
+
+            # 2f. Live-ledger contiguity, sentinel, and line-cap checks stay 100% fail-closed.
+            live_path.write_text(
+                orig_live_text + "- **Owner:** Duplicate Live Owner\n",
+                encoding="utf-8",
+            )
+            rep_live_int = verify_repository(repo, cfg, check_git_head_immutability=True)
+            self.assertFalse(rep_live_int.ok)
+            self.assertTrue(
+                any(
+                    i.code == "interleaved_record" and i.path == cfg.live_ledger
+                    for i in rep_live_int.issues
+                )
+            )
+
+            live_path.write_text(
+                orig_live_text.replace("<!-- ledger:sentinel -->\n", ""),
+                encoding="utf-8",
+            )
+            rep_sentinel = verify_repository(repo, cfg, check_git_head_immutability=True)
+            self.assertFalse(rep_sentinel.ok)
+            self.assertTrue(any(i.code == "missing_sentinel" for i in rep_sentinel.issues))
+
+            live_path.write_text(
+                orig_live_text + "".join(f"- Line {n}\n" for n in range(45)),
+                encoding="utf-8",
+            )
+            rep_cap = verify_repository(repo, cfg, check_git_head_immutability=True)
+            self.assertFalse(rep_cap.ok)
+            self.assertTrue(any(i.code == "line_cap_exceeded" for i in rep_cap.issues))
+            live_path.write_text(orig_live_text, encoding="utf-8")
+
+            # 2g. Conflict markers inside a HEAD-sealed shard still fail closed (broken_record_block).
+            conflict_rel = "docs/decisions/decisions_2026-01.md"
+            conflict_bytes = (
+                "# Frozen Ledger Shard: decisions [2026-01-05 .. 2026-01-05]\n\n"
+                "<!-- ledger:records -->\n"
+                "### 2026-01-05 - Conflict Shard\n"
+                "- **Owner:** Alice\n"
+                "- **Owner:** Bob\n"
+                "<<<<<<< HEAD\n"
+                "- Left\n"
+                "=======\n"
+                "- Right\n"
+                ">>>>>>> feat/side\n"
+            ).encode("utf-8")
+            (repo / conflict_rel).write_bytes(conflict_bytes)
+            conflict_entry = FrozenShardEntry(
+                path=conflict_rel,
+                first_date="2026-01-05",
+                last_date="2026-01-05",
+                records=1,
+                lines=11,
+                sha256=hashlib.sha256(conflict_bytes).hexdigest(),
+                frozen_at="2026-02-01T00:00:00Z",
+            )
+            manifest_path.write_text(
+                serialize_frozen_manifest([legacy_entry, conflict_entry]),
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "Commit shard with conflict markers")
+
+            for check_head in (False, True):
+                rep_conflict = verify_repository(repo, cfg, check_git_head_immutability=check_head)
+                self.assertFalse(rep_conflict.ok)
+                self.assertTrue(
+                    any(
+                        i.code == "broken_record_block" and i.path == conflict_rel
+                        for i in rep_conflict.issues
+                    )
+                )
+            self.assertEqual(cli_main(["verify", "--root", str(repo)]), 1)
+            self.assertEqual(cli_main(["pre-commit", "--root", str(repo)]), 1)
 
 
 if __name__ == "__main__":

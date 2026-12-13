@@ -151,7 +151,7 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertTrue(set(plugin_data.keys()).issubset(allowed_plugin_keys))
         self.assertEqual(plugin_data["name"], "git-ledger-rotate")
         self.assertEqual(plugin_data["displayName"], "Git Ledger Rotate")
-        self.assertEqual(plugin_data["version"], "0.2.0")
+        self.assertEqual(plugin_data["version"], "0.2.1")
         self.assertEqual(plugin_data["author"]["name"], "Zac de Lusignan")
         self.assertEqual(len(plugin_data["suggestedPrompts"]), 3)
         self.assertTrue((REPO_ROOT / plugin_data["logo"]).is_file())
@@ -185,9 +185,9 @@ class RepoHygieneTests(unittest.TestCase):
 
         py_data = parse_toml((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(py_data["project"]["name"], "git-ledger-rotate")
-        self.assertEqual(py_data["project"]["version"], "0.2.0")
-        self.assertEqual(git_ledger_rotate.__version__, "0.2.0")
-        self.assertEqual(ledger_cli.__version__, "0.2.0")
+        self.assertEqual(py_data["project"]["version"], "0.2.1")
+        self.assertEqual(git_ledger_rotate.__version__, "0.2.1")
+        self.assertEqual(ledger_cli.__version__, "0.2.1")
         self.assertEqual(py_data["project"]["requires-python"], ">=3.9")
         self.assertEqual(py_data["project"]["dependencies"], [])
 
