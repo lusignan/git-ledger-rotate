@@ -8,7 +8,7 @@ Rotating append-only Markdown decision or experiment ledgers configured with `.g
 
 <p align="left">
   <a href="https://github.com/lusignan/git-ledger-rotate/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/git-ledger-rotate/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#quickstart--hook-setup"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Google%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Google Antigravity | Gemini CLI"></a>
+  <a href="#quickstart-and-hook-setup"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Google%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Google Antigravity | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
@@ -23,7 +23,7 @@ Rotating append-only Markdown decision or experiment ledgers configured with `.g
 
 ## Benchmarks and runtime overhead
 
-Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines and 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` for `git-ledger-rotate v0.2.1` (`33` unit tests, `7,695` canonical `src/git_ledger_rotate/` lines of code (LOC), `mypy --strict` across `10` modules, **`0` LLM tokens**):
+Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines and 24 frozen shards, 25 warm samples)** via `PYTHONPATH=src python3 benchmarks/bench_ledger.py --assert-p50-ms 15.0 --assert-p99-ms 75.0` for `git-ledger-rotate v0.2.1` (`33` unit tests, `7,695` canonical `src/git_ledger_rotate/` LOC, `mypy --strict` across `10` modules, **`0` LLM tokens**):
 
 | Benchmark Scope | Samples | Median (p50, ms) | p99 (ms) | Gate Threshold | LLM Tokens |
 |---|---:|---:|---:|---|---:|
@@ -34,9 +34,9 @@ Measured live on **Python 3.14.3 (`Darwin arm64`, 10,000 live lines and 24 froze
 
 ---
 
-## Quickstart & Hook Setup
+## Quickstart and hook setup
 
-### 1. Install & Initialize
+### 1. Install and initialize
 
 Install in editable or standard mode (Python 3.9+):
 
@@ -57,9 +57,19 @@ Configure `.gitattributes` for your live append-only ledger:
 docs/decisions/DECISIONS.md merge=union
 ```
 
-Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) to `.agents/ledger-rotate.json` (or configure `[tool.git-ledger-rotate]` in `pyproject.toml`).
+Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) to `.agents/ledger-rotate.json` (or configure `[tool.git-ledger-rotate]` in `pyproject.toml`):
 
-### 2. Register in Claude Code, Google Antigravity & Gemini CLI
+```json
+{
+  "live_ledger": "docs/decisions/DECISIONS.md",
+  "archive_dir": "docs/decisions",
+  "frozen_manifest": "docs/decisions/ledger_frozen.toml",
+  "max_live_lines": 5000,
+  "enforce_pre_merge_anchor_check": true
+}
+```
+
+### 2. Register in Claude Code, Google Antigravity, and Gemini CLI
 
 - **Claude Code (`.claude/settings.json`):**
   ```json
@@ -108,7 +118,7 @@ Copy [examples/ledger-rotate.example.json](examples/ledger-rotate.example.json) 
 
 ---
 
-## CLI Reference & Configuration
+## CLI reference and configuration
 
 | Command | Description | Exit Codes |
 |---|---|---|
@@ -135,9 +145,9 @@ Config options:
 
 ---
 
-## Architecture & Internals Deep Dive
+## Architecture and internals deep dive
 
-### Why `merge=union` Needs a Retained Anchor
+### Why `merge=union` needs a retained anchor
 
 Append-only Markdown ledgers commonly use `merge=union` in `.gitattributes` so concurrent branches appending entries at EOF merge cleanly without conflicts. However, pruning old entries from the top of the live ledger while another branch is still open creates a subtle resurrection hazard:
 
@@ -154,7 +164,7 @@ flowchart TD
 
 `git-ledger-rotate` enforces the **Retained Anchor Invariant**: for every unmerged branch `B`, its merge-base ledger `<merge-base(HEAD, B)>:<live_ledger>` must contain the first retained record header line verbatim. Active worktree branches that violate this invariant block rotation (`exit 2`) and report the exact latest safe `--through YYYY-MM-DD` cutoff.
 
-### Hook Enforcement & Verification Codes
+### Hook enforcement and verification codes
 
 `hooks/ledger_guard.py` supports `--pre-commit`, `--verify`, and auto-detects **Claude Code** (`PreToolUse`), **Google Antigravity** (`PreToolUse`), and **Gemini CLI** (`BeforeTool`/`AfterTool`) payloads:
 - Canonicalizes target paths with `posixpath.normpath` before resolving so dot-segment traversals (`docs/../frozen_shard.md`) cannot bypass immutability checks
@@ -169,7 +179,7 @@ In `v0.2.1`, when a non-duplicate frozen shard listed in `ledger_frozen.toml` ha
 
 Note on intra-month splits and remainder shards: a repository may rotate an intra-month slice with `--through 2026-11-11` (`<prefix>_2026-11-01_to_2026-11-11.md`) and later seal the remainder of that month with `--month 2026-11` (`<prefix>_2026-11.md`). Both `rotate` and `verify` permit consecutive shards sharing a single boundary date (`span_start == prev_end`, e.g., a late-merged `2026-11-11` entry) if and only if their record header lines are strictly disjoint, while rejecting interior overlaps (`span_start < prev_end`), reversed chronology (`span_start < prev_start`), and cross-shard duplicate record headers as `overlapping_shard_dates`.
 
-### Cloud CI/CD, MCP Interoperability & Verification
+### Cloud CI/CD, MCP interoperability, and verification
 
 - **Containerized CI/CD & Pre-Commit Enforcement:** Pure Python 3.9+ stdlib (`dependencies = []`, `mypy --strict` across `10` source modules) runs `git-ledger-rotate pre-commit --json` and `git-ledger-rotate verify --json` identically across local `pre-commit` hooks, `GitHub Actions`, `Azure DevOps`, and `Docker` CI containers.
 - **MCP Tool-Server Coexistence:** Protects immutable audit shards during file and shell tool invocations alongside `MCP` tool servers, exiting via a zero-import fast path on unrelated tools or running in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
