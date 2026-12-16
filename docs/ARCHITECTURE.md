@@ -1,6 +1,6 @@
 # Architecture: `git-ledger-rotate` (`v0.2.1`)
 
-`git-ledger-rotate` (`v0.2.1`) spans `7,695` canonical lines of code (LOC) across `10` `.py` modules in `src/git_ledger_rotate/`, verified by `33` unit tests and `mypy --strict`.
+`git-ledger-rotate` (`v0.2.1`) spans `7,695` canonical LOC across `10` `.py` modules in `src/git_ledger_rotate/`, verified by `33` unit tests and `mypy --strict`.
 
 ## Design Goals
 
@@ -70,7 +70,7 @@ Dormant local branches (not checked out in an active worktree) emit structured w
 
 ## Atomic 3-File Swap & Rollback
 
-`rotate_ledger` stages all three outputs into sibling temporary files inside their target directories with `flush()` + `os.fsync()` before executing any replacement:
+`rotate_ledger` stages all three outputs into sibling temporary files inside their target directories with `flush()` then `os.fsync()` before executing any replacement:
 
 1. Replace `tmp_shard -> shard_path`
 2. Replace `tmp_manifest -> manifest_path`
