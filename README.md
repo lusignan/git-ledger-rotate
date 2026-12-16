@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="git-ledger-rotate" src="assets/opengraph.svg" width="100%">
+  <img alt="git-ledger-rotate" src="assets/opengraph.svg" width="70%">
 </p>
 
 # Git Ledger Rotate
