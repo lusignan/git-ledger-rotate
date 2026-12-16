@@ -1,5 +1,5 @@
-<p align="left">
-  <a href="#readme"><img alt="git-ledger-rotate" src="assets/logo.svg" height="72"></a>
+<p align="center">
+  <img alt="git-ledger-rotate" src="assets/opengraph.svg" width="100%">
 </p>
 
 # Git Ledger Rotate
@@ -150,8 +150,6 @@ exec python3 ./hooks/ledger_guard.py --pre-commit
 - **Concurrent commit race window without cross-worktree lease:** If an unguarded background worktree commits between `git for-each-ref` inspection and rotation completion, its merge base can shift; callers running parallel agents must acquire the cross-repo lease and re-verify `git for-each-ref` commit SHAs before finalizing rotation.
 - **Line-oriented append-only Markdown only:** `merge=union` rotation is designed strictly for append-only line/entry ledgers, not structured JSON/YAML files where union merges corrupt syntax.
 
-## Architecture docs and provenance
+## Architecture
 
 See [`docs/`](docs/) for `merge=union` three-way merge proofs, crash-recovery state transitions, and `ledger_frozen.toml` schema definitions.
-
-Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
