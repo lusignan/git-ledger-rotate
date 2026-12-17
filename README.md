@@ -2,8 +2,6 @@
   <img alt="git-ledger-rotate" src="assets/opengraph.svg" width="70%">
 </p>
 
-# Git Ledger Rotate
-
 Zero-dependency Python 3.9+ stdlib archival rotator (`v0.2.1`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that rotates append-only `merge=union` Markdown decision and experiment ledgers across concurrent `git worktree` branches using retained merge-base anchors, atomic `os.replace()` swaps, and SHA-256 `ledger_frozen.toml` seals.
 
 ## Why this exists
@@ -153,3 +151,5 @@ exec python3 ./hooks/ledger_guard.py --pre-commit
 ## Architecture
 
 See [`docs/`](docs/) for `merge=union` three-way merge proofs, crash-recovery state transitions, and `ledger_frozen.toml` schema definitions.
+
+Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
